@@ -11,7 +11,6 @@
   import SongPage from './pages/SongPage.svelte'
   import ArtistPage from './pages/ArtistPage.svelte'
   import AlbumPage from './pages/AlbumPage.svelte'
-  import TheatreMode from './pages/TheatreMode.svelte'
   import StatsView from './pages/StatsView.svelte'
   import TrackContextMenu from './components/TrackContextMenu.svelte'
   import MediaShelf from './components/MediaShelf.svelte'
@@ -22,23 +21,24 @@
   import TopbarLayout from './layouts/TopbarLayout.svelte'
   import HandheldLayout from './layouts/HandheldLayout.svelte'
   import { audio } from './lib/audio.js'
-  import { apiFetch } from './lib/api.js'
+  import { apiFetch, apiUrl } from './lib/api.js'
   import { createMixController } from './lib/mix.js'
   import { normalizePlayable, normalizeTrack, trackKey } from './lib/tracks.js'
-  import { queue, hydrateQueue, persistQueue, seed, selectNext, selectPrevious, playUpcoming, selectUpcoming, playNext, addToQueue, appendTracks, removeUpcoming, clearUpcoming, clearManualUpcoming, reorderUpcoming, reconcilePartyQueue, toggleShuffle, cycleRepeat } from './lib/queue.js'
+  import { queue, hydrateQueue, persistQueue, seed, selectNext, selectPrevious, playUpcoming, selectUpcoming, playNext, addToQueue, appendTracks, removeUpcoming, clearUpcoming, clearManualUpcoming, reorderUpcoming, reconcilePartyQueue, toggleShuffle, cycleRepeat, replaceNowPlaying, replaceUpcoming } from './lib/queue.js'
 
   const playPulse = spring(1, { stiffness: 320, damping: 14 })
-  let pipWindow = null, pipLyricsOpen = false, pipLyricsFor = null, pipLiked = false, accent = '#f2ece4'
-  const DEFAULT_PALETTE = { accent: '#f2ece4', ambient: '#5c2a4a', shadow: '#8a3a2e', neutral: false }
+  let pipWindow = null, pipLyricsOpen = false, pipLyricsFor = null, pipLiked = false, accent = '#ffffff'
+  let pipLyricsOffset = 0
+  const DEFAULT_PALETTE = { accent: '#ffffff', ambient: '#5c2a4a', shadow: '#8a3a2e', neutral: false }
   const NEUTRAL_PALETTE = { accent: '#34302d', ambient: '#24211f', shadow: '#161311', neutral: true }
   const paletteCache = new Map()
   let paletteLoading = false, paletteRequest = 0
   const PALETTE_KEY = 'myriddim.palette.v1'
 
   let playlists = [], full = null, artistData = null, albumData = null, checking = true, authenticated = false
-  let authText = '', authError = '', connecting = false, actionTrack = null, showAddModal = false, editing = false, editTitle = '', editDescription = ''
+  let authError = '', actionTrack = null, showAddModal = false, editing = false, editTitle = '', editDescription = ''
   let pickerQuery = '', pickerMembership = {}, pickerChecking = false, pickerDragY = 0, pickerDragStart = null, pickerListEl = null
-  let oauthTab = 'paste', oauthClientId = '', oauthClientSecret = '', oauthDevice = null, oauthCode = '', oauthError = '', oauthBusy = false, setupTab = 'oauth'
+  let chromeState = 'idle', chromeMessage = '', chromeBusy = false, chromePollTimer = null
   let currentTrack = null, currentIndex = -1, theatreOpen = false, toast = '', toastTimer, activeQueue = { history: [], nowPlaying: null, upNext: [], repeat: 'off', shuffle: false }, isPlaying = false, currentTime = 0, duration = 0, volume = 1, loadingTrack = false, listenRecorded = false, queueOpen = false, draggedIndex = -1, queueTab = 'queue', playbackRequest = 0, playbackAbort = null
   let queueBarInset = 0
   async function refreshQueueInset() {
@@ -55,6 +55,7 @@
   }
   $: if (queueOpen && !theatreOpen) refreshQueueInset()
   let remotePollTimer = null, remotePublishTimer = null, remoteCommandsBusy = false, remoteExecutedCommandIds = new Set(), lastRemotePublish = 0
+  let remoteWaitActive = false, remoteWaitAbort = null, remoteLastCommandId = 0
   const REMOTE_SYNC_INTERVAL = 2750
   let partyRoom = null, partyPopoverOpen = false, partySetupOpen = false, partyPollTimer = null, partyInviteBase = '', partyPlayedId = null, partySkipHandledId = null
   let partyQueueSnapshot = null
@@ -63,6 +64,10 @@
   let quickPicks = [], recommendations = [], recommendationForId = null, recommendationLoading = false, recommendationRequest = 0, discoverTracks = [], discoverForId = null, discoverLoading = false, discoverRequest = 0, stats = { month: '', totalMinutes: 0, monthly: [], heavyRotation: [] }, persistentHistory = [], searchQuery = '', searchResults = [], searchTimer, searchRequest = 0, searching = false, searchError = '', searchSuggestionIndex = -1, showCreate = false, newTitle = '', newDescription = '', preloadedTrackId = null
   const searchCache = new Map()
   const SEARCH_CACHE_TTL = 30000
+  // Which catalogue the search looks in. YouTube stays the default, so nothing
+  // changes until SoundCloud is picked. The choice stays on this device.
+  let searchSource = 'youtube'
+  try { if (localStorage.getItem('ytm.searchSource') === 'soundcloud') searchSource = 'soundcloud' } catch { /* storage is optional */ }
   let smartPlaylists = [], smartPlaylistsLoading = false, smartPlaylistsError = '', showSmartModal = false
   let settingsOpen = false
   $: activeShell = ({ sidebar: SidebarLayout, topbar: TopbarLayout, handheld: HandheldLayout }[$settings.shellLayout] || SidebarLayout)
@@ -77,28 +82,49 @@
   const formatTime = seconds => { if (!Number.isFinite(seconds)) return '0:00'; return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}` }
 
   function remotePayload() {
+    // Read the sound itself, not a stored copy: a faded deck can leave the copy behind.
+    // A deck that is swapping its sound reports 0 for a moment; the stored
+    // clock is the truth then, so the phone never sees a jump to 0:00.
+    const liveTime = audio && Number.isFinite(audio.currentTime) && (audio.currentTime > 0 || !isPlaying)
+      ? audio.currentTime
+      : currentTime
+    const liveDuration = audio && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration
     return {
       current_track: currentTrack ? { id: currentTrack.id, videoId: currentTrack.videoId, canonicalId: currentTrack.canonicalId, title: currentTrack.title, artist: currentTrack.artist, album: currentTrack.album, thumbnail: currentTrack.thumbnail } : null,
       is_playing: isPlaying,
-      current_time: Number.isFinite(currentTime) ? currentTime : 0,
-      duration: Number.isFinite(duration) ? duration : 0,
+      current_time: Number.isFinite(liveTime) ? liveTime : 0,
+      duration: Number.isFinite(liveDuration) ? liveDuration : 0,
       volume,
       shuffle: !!activeQueue.shuffle,
       repeat: activeQueue.repeat || 'off',
       queue: activeQueue.upNext || [],
+      crossfade: !!$settings.crossfade,
+      crossfade_seconds: Number($settings.crossfadeDuration) || 0,
     }
   }
-  function publishRemoteState() {
+  // The old /api/debug/sync tracer wrote to the install directory. It is gone:
+  // the engine keeps a local no-op logger so playback code needs no change.
+  audio.setLogger(() => {})
+  let remotePublishReason = ''
+  function publishRemoteState(reason = 'unknown') {
+    if (!remotePublishReason) remotePublishReason = reason
     if (remotePublishTimer) return
     const delay = Math.max(0, REMOTE_SYNC_INTERVAL - (Date.now() - lastRemotePublish))
     remotePublishTimer = setTimeout(async () => {
       remotePublishTimer = null
+      const why = remotePublishReason || 'unknown'
+      remotePublishReason = ''
       lastRemotePublish = Date.now()
-      try { await apiFetch('/api/remote/state', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(remotePayload()) }) } catch { /* remote control is optional */ }
+      const payload = remotePayload()
+      syncLog(`pub why=${why} track=${trackKey(payload.current_track)} t=${Number(payload.current_time).toFixed(2)} playing=${payload.is_playing} deck=${Number(audio?.currentTime || 0).toFixed(2)} wait=${delay.toFixed(0)}ms`)
+      try { await apiFetch('/api/remote/state', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) }) } catch { /* remote control is optional */ }
     }, delay)
   }
   async function executeRemoteCommands(commands) {
-    if (remoteCommandsBusy || !Array.isArray(commands) || !commands.length) return
+    if (!Array.isArray(commands) || !commands.length) return
+    // Remember the newest id so the waiting call asks only for fresh commands.
+    remoteLastCommandId = Math.max(remoteLastCommandId, ...commands.map(command => Number(command?.id) || 0))
+    if (remoteCommandsBusy) return
     remoteCommandsBusy = true
     const ids = []
     try {
@@ -107,20 +133,28 @@
         ids.push(command.id)
         if (remoteExecutedCommandIds.has(command.id)) continue
         const payload = command.payload
-        if (command.action === 'toggle_play') togglePlay()
+        if (command.action === 'toggle_play') togglePlay('remote')
+        else if (command.action === 'set_playing') { const want = !!payload; if (want !== isPlaying) togglePlay('remote') }
         else if (command.action === 'previous') previous()
         else if (command.action === 'next') next()
         else if (command.action === 'seek') seekTo(payload)
         else if (command.action === 'set_volume') { volume = Number(payload); audio.volume = volume; savePlayerState() }
         else if (command.action === 'toggle_shuffle') toggleShuffle()
         else if (command.action === 'toggle_repeat') cycleRepeat()
-        else if (command.action === 'play_track' && payload) playQueue([payload])
+                else if (command.action === 'play_track' && payload) {
+          const remote = remotePlayable(payload)
+          if (remote) { if (audio.dataset.track === remote.videoId) audio.dataset.track = null; playQueue([remote]) }
+        }
+        else if (command.action === 'queue_track' && payload) { const remote = remotePlayable(payload); if (remote) appendTrack(remote) }
+        else if (command.action === 'queue_remove' && payload) removeUpcoming(payload)
+        else if (command.action === 'queue_move' && payload) reorderUpcoming(Number(payload.from), Number(payload.to))
+        else if (command.action === 'queue_clear') clearUpcoming()
         remoteExecutedCommandIds.add(command.id)
       }
       const response = await apiFetch('/api/remote/commands/ack', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids}) })
       if (!response.ok) throw Error(`Remote command acknowledgement failed (${response.status})`)
       ids.forEach(id => remoteExecutedCommandIds.delete(id))
-      publishRemoteState()
+      publishRemoteState('cmdack')
     } finally { remoteCommandsBusy = false }
   }
   async function pollRemoteState() {
@@ -131,11 +165,52 @@
       await executeRemoteCommands(data.pending_commands)
     } catch { /* phone may be offline */ }
   }
-  function startRemoteSync() {
-    publishRemoteState()
-    pollRemoteState()
-    remotePollTimer = setInterval(pollRemoteState, REMOTE_SYNC_INTERVAL)
+  // A minimized window slows timers down, so a poll can lag a minute. One
+  // request stays open on the server and returns the moment the phone taps.
+  async function waitRemoteCommands() {
+    if (!remoteWaitActive) return
+    const controller = new AbortController()
+    remoteWaitAbort = controller
+    try {
+      const response = await apiFetch(`/api/remote/wait?since=${remoteLastCommandId}&timeout=8`, { signal: controller.signal })
+      if (response.ok) {
+        const data = await response.json()
+        if (Array.isArray(data.pending_commands) && data.pending_commands.length) await executeRemoteCommands(data.pending_commands)
+      }
+    } catch { /* the loop asks again */ }
+    finally { if (remoteWaitAbort === controller) remoteWaitAbort = null }
   }
+  async function remoteWaitLoop() {
+    while (remoteWaitActive) {
+      await waitRemoteCommands()
+      if (!remoteWaitActive) break
+      // The hold returns at least every few seconds, so this keeps the phone's
+      // copy fresh even when a minimized window slows every timer down.
+      publishRemoteState('wait-loop')
+      await new Promise(resolve => setTimeout(resolve, 300))
+    }
+  }
+  function startRemoteSync() {
+    remoteWaitActive = true
+    publishRemoteState('start')
+    pollRemoteState()
+    remoteWaitLoop()
+    // The phone needs a fresh stamp and a fresh position, not only a change.
+    // Without this beat it says "Reconnecting" while the computer still plays.
+    // Commands arrive through the long hold below, so this beat only publishes
+    // state. The extra state read every 2.75 s was a duplicate request.
+    remotePollTimer = setInterval(() => publishRemoteState('interval'), REMOTE_SYNC_INTERVAL)
+  }
+
+  // Theatre Mode is 1,500 lines and opens only on demand, so load it then.
+  let TheatreMode = null, theatreLoader = null
+  function loadTheatreMode() {
+    if (theatreLoader) return
+    theatreLoader = import('./pages/TheatreMode.svelte')
+      .then(module => { TheatreMode = module.default })
+      .catch(() => { theatreLoader = null })
+  }
+  $: if (theatreOpen) loadTheatreMode()
 
   async function health() { const response = await apiFetch('/api/health'); if (!response.ok) throw Error('Could not reach the backend.'); return response.json() }
 
@@ -177,6 +252,7 @@
     if (!partyRoom) partySetupOpen = !partySetupOpen
     else partyPopoverOpen = !partyPopoverOpen
   }
+  let partyHostToken = ''
   async function createParty(customSettings = {}) {
     try {
       const response = await apiFetch('/api/party/create', {
@@ -191,6 +267,7 @@
       if (response.status !== 201 || data.error) throw Error('Failed to start party: check backend server')
       partyAppliedIds.clear(); partyPlayedId = null; partySkipHandledId = null
       partyQueueSnapshot = [...activeQueue.upNext]
+      partyHostToken = data.host_token || ''
       partyRoom = await refreshPartyInviteUrl(decorateParty(data))
       partySetupOpen = false
       partyPopoverOpen = true
@@ -204,6 +281,7 @@
     }
   }
   function endPartyLocal() {
+    partyHostToken = ''
     clearInterval(partyPollTimer)
     partyPollTimer = null
     partyRoom = null
@@ -229,14 +307,14 @@
       }
       queue.set({ ...activeQueue, upNext: partyQueueSnapshot ? [...partyQueueSnapshot] : activeQueue.upNext.filter(item => !room.queue?.some(entry => entry.videoId === item.videoId)) })
     }
-    apiFetch('/api/party/close', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code: room.code }) }).catch(() => {})
+    apiFetch('/api/party/close', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code: room.code, host_token: partyHostToken }) }).catch(() => {})
     endPartyLocal()
     showToast(mode === 'save' ? 'Party session saved' : mode === 'wipe' ? 'Guest tracks removed' : 'Party ended')
   }
   async function partyAction(path, body = {}) {
     if (!partyRoom?.code) return
     try {
-      const response = await apiFetch(`/api/party/${path}`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code: partyRoom.code, ...body }) })
+      const response = await apiFetch(`/api/party/${path}`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code: partyRoom.code, host_token: partyHostToken, ...body }) })
       const data = await response.json()
       if (!response.ok || data.error) throw Error(data.error || 'Party command failed')
       applyPartyCommands(data.commands)
@@ -267,7 +345,7 @@
       const activePartyTrack = data.active_track?.videoId
       if (data.skip_requested && activePartyTrack && partySkipHandledId !== activePartyTrack) {
         partySkipHandledId = activePartyTrack
-        await apiFetch('/api/party/played', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code: partyRoom.code, video_id: activePartyTrack }) }).catch(() => {})
+        await apiFetch('/api/party/played', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code: partyRoom.code, video_id: activePartyTrack, host_token: partyHostToken }) }).catch(() => {})
         next()
       }
       // Keep the local party-owned slice in the server's vote/priority order
@@ -290,7 +368,7 @@
   }
   async function reportPartyPlayed(track = currentTrack) {
     if (!partyRoom?.code || !track?.videoId) return
-    try { await apiFetch('/api/party/played', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code: partyRoom.code, video_id: track.videoId }) }) } catch { /* best-effort */ }
+    try { await apiFetch('/api/party/played', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code: partyRoom.code, video_id: track.videoId, host_token: partyHostToken }) }) } catch { /* best-effort */ }
   }
   function notifyPartyTrackStarted(track) {
     if (!partyRoom?.code || !track?.videoId || partyPlayedId === track.videoId) return
@@ -324,9 +402,89 @@
       playlists = data.playlists || data
     } catch (error) { playlistsError = error.message } finally { playlistsLoaded = true }
   }
-  async function connect() { authError = ''; connecting = true; try { const response = await apiFetch('/api/auth/setup', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({auth: authText}) }); const data = await response.json(); if (!response.ok || data.error) throw Error(data.error); authenticated = true; sessionState = 'ok'; localStorage.setItem('ytm.session', 'ok'); authText = ''; await loadPlaylists(); await loadDiscovery() } catch (error) { authError = error.message } finally { connecting = false } }
-  async function oauthStart() { oauthError = ''; oauthBusy = true; try { const response = await apiFetch('/api/auth/oauth/init', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ client_id: oauthClientId.trim(), client_secret: oauthClientSecret.trim() }) }); const data = await response.json(); if (!response.ok || data.error) throw Error(data.error); oauthDevice = data } catch (error) { oauthError = error.message } finally { oauthBusy = false } }
-  async function oauthFinish() { oauthError = ''; oauthBusy = true; try { const response = await apiFetch('/api/auth/oauth/complete', { method: 'POST', headers: {'Content-Type':'application/json'} }); const data = await response.json(); if (!response.ok || data.error) throw Error(data.error); authenticated = true; sessionState = 'ok'; localStorage.setItem('ytm.session', 'ok'); oauthDevice = null; oauthCode = ''; await loadPlaylists(); await loadDiscovery() } catch (error) { oauthError = error.message } finally { oauthBusy = false } }
+  // One-button sign-in: the backend opens its own Chrome window and captures
+  // the YouTube session over that browser's DevTools endpoint, so nothing is
+  // ever copied, exported or pasted here.
+  const CHROME_POLL_MS = 1200
+  $: chromeBusy = chromeState === 'starting' || chromeState === 'waiting' || chromeState === 'connecting'
+  function stopChromePoll() { clearTimeout(chromePollTimer); chromePollTimer = null }
+  async function startChromeLogin() {
+    if (chromeBusy) return
+    authError = ''
+    chromeState = 'starting'
+    chromeMessage = 'Opening Chrome…'
+    try {
+      const response = await apiFetch('/api/auth/chrome/start', { method: 'POST' })
+      const data = await response.json()
+      if (!response.ok || data.error) throw Error(data.error || 'Could not open Chrome')
+      chromeState = data.state || 'waiting'
+      chromeMessage = data.message || ''
+      scheduleChromePoll()
+    } catch (error) {
+      chromeState = 'error'
+      chromeMessage = error.message
+    }
+  }
+  function scheduleChromePoll() {
+    clearTimeout(chromePollTimer)
+    chromePollTimer = setTimeout(async () => {
+      try {
+        const response = await apiFetch('/api/auth/chrome/status')
+        const data = await response.json()
+        if (data.state) { chromeState = data.state; chromeMessage = data.message || '' }
+        if (data.state === 'connected') {
+          stopChromePoll()
+          authenticated = true
+          sessionState = 'ok'
+          localStorage.setItem('ytm.session', 'ok')
+          showToast(data.account ? `Connected as ${data.account}` : 'Connected to YouTube Music')
+          await loadPlaylists()
+          await loadDiscovery()
+          return
+        }
+        if (['error', 'closed', 'timeout', 'cancelled', 'idle'].includes(data.state)) { stopChromePoll(); return }
+      } catch (error) { /* a backend hiccup should not abandon a window that is still open */ }
+      scheduleChromePoll()
+    }, CHROME_POLL_MS)
+  }
+  async function cancelChromeLogin() {
+    stopChromePoll()
+    chromeState = 'idle'
+    chromeMessage = ''
+    try { await apiFetch('/api/auth/chrome/cancel', { method: 'POST' }) } catch { /* closing is best-effort */ }
+  }
+
+  async function switchChromeAccount() {
+    if (chromeBusy) return
+    if (!confirm('Sign out of the saved Chrome account and choose a different one? Playback will stop.')) return
+    stopChromePoll()
+    authError = ''
+    chromeState = 'starting'
+    chromeMessage = 'Clearing the saved Chrome sign-in…'
+    try {
+      const logout = await apiFetch('/api/auth/logout', { method: 'POST' })
+      if (!logout.ok) throw Error('Could not sign out of the current account')
+      audio?.pause()
+      playlists = []
+      full = null
+      currentTrack = null
+      authenticated = false
+      checking = false
+      settingsOpen = false
+      const response = await apiFetch('/api/auth/chrome/switch', { method: 'POST' })
+      const data = await response.json()
+      if (!response.ok || data.error) throw Error(data.error || 'Could not open Chrome')
+      chromeState = data.state || 'waiting'
+      chromeMessage = data.message || ''
+      scheduleChromePoll()
+      showToast('Chrome sign-in reset — pick an account')
+    } catch (error) {
+      chromeState = 'error'
+      chromeMessage = error.message
+      if (authenticated) showToast('Could not switch accounts')
+    }
+  }
+
   async function loadDiscovery() {
     const [quickResponse, statsResponse, historyResponse, artistResponse] = await Promise.all([
       apiFetch('/api/home/quick-picks'),
@@ -493,7 +651,7 @@
     if (recentResponse.ok) recentPlaylists = (await recentResponse.json()).playlists || []
   }
   let moods = [], activeMood = null, moodPlaylists = [], moodLoading = false
-  let ytmShelves = [], ytmFeedLoading = false, ytmFeedLoaded = false
+  let ytmShelves = [], ytmFeedLoading = false, ytmFeedLoaded = false, ytmFeedFailed = false
   let smartMix = [], smartMixLoading = false
   async function loadSmartMix() {
     smartMixLoading = true
@@ -525,17 +683,19 @@
     } catch { moodPlaylists = [] } finally { moodLoading = false }
   }
   function setHomeView(view) { homeView = view; localStorage.setItem('ytm.view', view); if (view === 'favorites' && !likedLoaded) loadLiked() }
-  $: if (homeView === 'discover') { if (!moods.length) loadMoods(); if (!ytmFeedLoaded && !ytmFeedLoading) loadYtmFeed() }
-  async function loadYtmFeed() {
+  $: if (authenticated && (homeView === 'home' || homeView === 'discover') && !ytmFeedLoaded && !ytmFeedLoading && !ytmFeedFailed) { loadYtmFeed(); if (homeView === 'discover' && !moods.length) loadMoods() }
+  async function loadYtmFeed(refresh = false) {
     if (ytmFeedLoading) return
     ytmFeedLoading = true
+    if (refresh) { ytmFeedFailed = false; ytmFeedLoaded = false }
     try {
-      const response = await apiFetch('/api/ytm/feed')
+      const response = await apiFetch(`/api/ytm/feed${refresh ? '?refresh=1' : ''}`)
       const data = await response.json()
       if (!response.ok || data.error) throw Error(data.error || 'Feed unavailable')
       ytmShelves = data.shelves || []
       ytmFeedLoaded = true
-    } catch { ytmShelves = [] } finally { ytmFeedLoading = false }
+      ytmFeedFailed = false
+    } catch { ytmShelves = []; ytmFeedFailed = true } finally { ytmFeedLoading = false }
   }
   async function loadLiked() {
     likedLoading = true
@@ -720,6 +880,10 @@
   async function deleteCurrentPlaylist() { if (!full?.owned || !confirm(`Delete ${full.title}?`)) return; const deleted = full; full = null; playlists = playlists.filter(item => item.id !== deleted.id); try { const response = await apiFetch('/api/playlist/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({playlist_id:deleted.id})}); if (!response.ok) throw Error(); showToast('Playlist deleted') } catch { playlists = [deleted, ...playlists]; showToast('Could not delete playlist') } }
   function applyPalette(palette) {
     const next = { ...DEFAULT_PALETTE, ...(palette || {}) }
+    // The UI accent is always acid lime. The cover only feeds the ambient glow.
+    next.accent = '#b8ff2c'
+    next.ambient = next.neutral ? '#101014' : (next.ambient || '#101014')
+    next.shadow = next.neutral ? '#050506' : (next.shadow || '#050506')
     accent = next.accent
     document.documentElement.style.setProperty('--accent', next.accent)
     document.documentElement.style.setProperty('--ambient', next.ambient)
@@ -835,7 +999,7 @@
       pipWindow.document.title = 'Now Playing'
       pipWindow.document.body.innerHTML = `<div class="pip"><div class="pip-top"><div class="pip-art-wrap"><img id="pip-art" alt="" /></div><div class="pip-meta"><strong id="pip-title"></strong><span id="pip-artist"></span><div class="pip-actions"><button id="pip-like" title="Like this song" aria-label="Like this song">♡</button><button id="pip-lyrics" title="Show lyrics" aria-label="Show lyrics">🎤</button></div></div><button id="pip-close" title="Close mini player" aria-label="Close mini player">×</button></div><div id="pip-lyrics-drawer" class="pip-lyrics-drawer" hidden><div class="pip-lyrics-head"><strong>Lyrics</strong><span id="pip-lyrics-status"></span></div><div id="pip-lyrics-lines" class="pip-lyrics-lines"></div></div><div class="pip-controls"><button id="pip-prev" aria-label="Previous">|◀</button><button id="pip-play" class="pip-play" aria-label="Play">▶</button><button id="pip-next" aria-label="Next">▶|</button></div><div class="pip-seek"><span id="pip-time">0:00</span><input id="pip-seek-range" type="range" min="0" max="0" value="0" step="0.1" aria-label="Seek" /><span id="pip-dur">0:00</span></div><label class="pip-volume"><span>Volume</span><input id="pip-volume-range" type="range" min="0" max="1" value="${volume}" step="0.01" aria-label="Volume" /></label></div>`
       const style = pipWindow.document.createElement('style')
-      style.textContent = `*{box-sizing:border-box}body{margin:0;background:#101014;color:#f4f4f5;font-family:Inter,ui-sans-serif,system-ui,sans-serif}.pip{position:relative;display:flex;flex-direction:column;min-height:100vh;padding:18px;overflow:hidden;background:radial-gradient(circle at 12% 0%,var(--ambient,#8b75c7) 0%,transparent 42%),radial-gradient(circle at 100% 100%,var(--accent,#c4b5fd) 0%,transparent 48%),#101014}.pip:before{content:'';position:absolute;inset:-35%;z-index:0;background:var(--ambient,#8b75c7);opacity:.12;filter:blur(70px);border-radius:50%;pointer-events:none}.pip>*{position:relative;z-index:1}.pip-top{display:flex;align-items:flex-start;gap:12px;padding:2px}.pip-art-wrap{width:76px;height:76px;flex:0 0 auto;padding:2px;border-radius:20px;background:linear-gradient(135deg,#ffffff55,#ffffff08);box-shadow:0 12px 32px #0008}.pip-art-wrap img{width:100%;height:100%;border-radius:18px;object-fit:cover;background:#252331}.pip-meta{flex:1;min-width:0;padding-top:3px}.pip-meta strong,.pip-meta span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.pip-meta strong{font-size:1rem;line-height:1.25}.pip-meta span{margin-top:5px;color:#b4b4bf;font-size:.78rem}.pip-actions{display:flex;gap:6px;margin-top:11px}.pip-actions button{width:28px;height:28px;border:1px solid #ffffff1c;border-radius:9px;color:#c7c7d0;background:#ffffff0b;cursor:pointer;font-size:.85rem}.pip-actions button:hover,.pip-actions button.active{color:#111;background:var(--accent,#c4b5fd)}#pip-close{width:28px;height:28px;border:0;border-radius:50%;color:#aaa;background:#ffffff0b;font-size:1.25rem;line-height:1;cursor:pointer}#pip-close:hover{color:#fff;background:#ffffff1c}.pip-controls{display:flex;justify-content:center;align-items:center;gap:28px;margin-top:auto;padding:12px 0 8px}.pip-controls button{border:0;background:none;color:#ddd;font-size:1.05rem;cursor:pointer}.pip-play{width:50px;height:50px;border-radius:50%;color:#111!important;background:#fff!important;box-shadow:0 6px 20px #0008}.pip-seek{display:flex;align-items:center;gap:9px;color:#a1a1aa;font-size:.68rem;font-variant-numeric:tabular-nums}.pip-seek input,.pip-volume input{flex:1;min-width:0;accent-color:var(--accent,#c4b5fd);cursor:pointer}.pip-volume{display:flex;align-items:center;gap:9px;margin-top:8px;color:#a1a1aa;font-size:.68rem}.pip-volume input{width:auto}.pip-lyrics-drawer{height:120px;margin-top:12px;padding:10px;border:1px solid #ffffff16;border-radius:14px;background:#08080bb8;overflow:hidden}.pip-lyrics-drawer[hidden]{display:none}.pip-lyrics-head{display:flex;justify-content:space-between;margin-bottom:6px;color:#ddd;font-size:.75rem}.pip-lyrics-head span{color:#999;font-size:.65rem}.pip-lyrics-lines{height:88px;overflow:auto;color:#d4d4d8;font-size:.75rem;line-height:1.55;scrollbar-width:thin}.pip-lyric{display:block;width:100%;padding:2px 0;border:0;color:#a1a1aa;background:none;text-align:left;cursor:pointer}.pip-lyric.active{color:#fff;font-weight:700}`
+      style.textContent = `*{box-sizing:border-box}body{margin:0;background:#050506;color:#ffffff;font-family:var(--font)}.pip{position:relative;display:flex;flex-direction:column;min-height:100vh;padding:18px;overflow:hidden;background:radial-gradient(circle at 12% 0%,var(--ambient,#8b75c7) 0%,transparent 42%),radial-gradient(circle at 100% 100%,var(--accent,#b8ff2c) 0%,transparent 48%),#050506}.pip:before{content:'';position:absolute;inset:-35%;z-index:0;background:var(--ambient,#8b75c7);opacity:.12;filter:blur(70px);border-radius:50%;pointer-events:none}.pip>*{position:relative;z-index:1}.pip-top{display:flex;align-items:flex-start;gap:12px;padding:2px}.pip-art-wrap{width:76px;height:76px;flex:0 0 auto;padding:2px;border-radius:20px;background:linear-gradient(135deg,#ffffff55,#ffffff08);box-shadow:0 12px 32px #0008}.pip-art-wrap img{width:100%;height:100%;border-radius:18px;object-fit:cover;background:#1b1b20}.pip-meta{flex:1;min-width:0;padding-top:3px}.pip-meta strong,.pip-meta span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.pip-meta strong{font-size:1rem;line-height:1.25}.pip-meta span{margin-top:5px;color:#b4b4bf;font-size:.78rem}.pip-actions{display:flex;gap:6px;margin-top:11px}.pip-actions button{width:28px;height:28px;border:1px solid #ffffff1c;border-radius:9px;color:#c7c7d0;background:#ffffff0b;cursor:pointer;font-size:.85rem}.pip-actions button:hover,.pip-actions button.active{color:#111;background:var(--accent,#b8ff2c)}#pip-close{width:28px;height:28px;border:0;border-radius:50%;color:#aaa;background:#ffffff0b;font-size:1.25rem;line-height:1;cursor:pointer}#pip-close:hover{color:#fff;background:#ffffff1c}.pip-controls{display:flex;justify-content:center;align-items:center;gap:28px;margin-top:auto;padding:12px 0 8px}.pip-controls button{border:0;background:none;color:#ddd;font-size:1.05rem;cursor:pointer}.pip-play{width:50px;height:50px;border-radius:50%;color:#050506!important;background:#b8ff2c!important;box-shadow:0 0 26px rgba(184,255,44,.4)}.pip-seek{display:flex;align-items:center;gap:9px;color:#8e8e93;font-size:.68rem;font-variant-numeric:tabular-nums}.pip-seek input,.pip-volume input{flex:1;min-width:0;accent-color:var(--accent,#b8ff2c);cursor:pointer}.pip-volume{display:flex;align-items:center;gap:9px;margin-top:8px;color:#8e8e93;font-size:.68rem}.pip-volume input{width:auto}.pip-lyrics-drawer{height:120px;margin-top:12px;padding:10px;border:1px solid #ffffff16;border-radius:14px;background:#08080bb8;overflow:hidden}.pip-lyrics-drawer[hidden]{display:none}.pip-lyrics-head{display:flex;justify-content:space-between;margin-bottom:6px;color:#ddd;font-size:.75rem}.pip-lyrics-head span{color:#999;font-size:.65rem}.pip-lyrics-lines{height:88px;overflow:auto;color:#d4d4d8;font-size:.75rem;line-height:1.55;scrollbar-width:thin}.pip-lyric{display:block;width:100%;padding:2px 0;border:0;color:#8e8e93;background:none;text-align:left;cursor:pointer}.pip-lyric.active{color:#fff;font-weight:700}`
       pipWindow.document.head.appendChild(style)
       pipWindow.document.getElementById('pip-play').addEventListener('click', togglePlay)
       pipWindow.document.getElementById('pip-prev').addEventListener('click', previous)
@@ -869,6 +1033,7 @@
     const target = pipWindow.document.getElementById('pip-lyrics-lines')
     if (!target) return
     target.textContent = ''
+    pipLyricsOffset = 0
     if (status) status.textContent = 'Loading…'
     try {
       const params = new URLSearchParams({ track_id: id, title: currentTrack.title || '', artist: currentTrack.artist || '', duration: String(duration || '') })
@@ -876,25 +1041,44 @@
       const data = await response.json()
       if (!pipWindow?.document || pipLyricsFor !== id) return
       const lines = (data.lines || []).filter(line => line && Number.isFinite(Number(line.time)) && line.text)
-      if (!lines.length) { if (status) status.textContent = 'No lyrics'; return }
-      if (status) status.textContent = data.estimated ? 'Estimated timing' : 'Synced'
+      if (!lines.length) { if (status) status.textContent = data.instrumental ? 'Instrumental' : 'No lyrics'; return }
+      const offset = await resolvePipLyricOffset(id, data)
+      if (!pipWindow?.document || pipLyricsFor !== id) return
+      pipLyricsOffset = offset
+      if (status) status.textContent = data.estimated ? 'Estimated timing' : (offset > 0 ? 'Synced · intro aligned' : 'Synced')
       for (const line of lines) {
         const button = pipWindow.document.createElement('button')
         button.className = 'pip-lyric'
         button.textContent = line.text
         button.dataset.time = String(line.time)
-        button.addEventListener('click', () => seekLine(Number(line.time)))
+        button.addEventListener('click', () => seekLine(Number(line.time) + pipLyricsOffset))
         target.appendChild(button)
       }
       updatePipLyricsActive()
     } catch { if (status) status.textContent = 'Lyrics unavailable' }
   }
   function seekLine(time) { if (Number.isFinite(time)) seekTo(time) }
+  // A music video (or the audio taken from it) can open with a beat intro the
+  // studio lyric record does not have; shift the clock instead of the lines.
+  async function resolvePipLyricOffset(id, data) {
+    const recordDuration = Number(data?.duration) || 0
+    const mediaDuration = Number(duration) || 0
+    if (data?.estimated || !recordDuration || !mediaDuration) return 0
+    const gap = mediaDuration - recordDuration
+    if (gap <= 2.5 || gap > 300) return 0
+    try {
+      const params = new URLSearchParams({ video_id: id, audio_duration: String(mediaDuration), title: currentTrack?.title || '', artist: currentTrack?.artist || '' })
+      const response = await apiFetch(`/api/video-offset?${params}`)
+      const resolved = await response.json()
+      if (!response.ok || resolved.source === 'delta_estimate') return 0
+      return Math.max(0, Math.min(Number(resolved.intro_offset) || 0, gap + 10))
+    } catch { return 0 }
+  }
   function updatePipLyricsActive() {
     if (!pipWindow?.document) return
     const lines = [...pipWindow.document.querySelectorAll('.pip-lyric')]
     let active = -1
-    lines.forEach((line, index) => { if (Number(line.dataset.time) <= currentTime) active = index })
+    lines.forEach((line, index) => { if (Number(line.dataset.time) + pipLyricsOffset <= currentTime) active = index })
     lines.forEach((line, index) => line.classList.toggle('active', index === active))
   }
   async function togglePipLike() {
@@ -944,6 +1128,7 @@
     sleepTimerMinutes = Number(minutes) || 0
     if (sleepTimerMinutes > 0) {
       sleepTimerId = setTimeout(() => {
+        syncLog(`sleep-timer fired min=${sleepTimerMinutes}`)
         audio.pause()
         isPlaying = false
         sleepTimerId = null
@@ -952,6 +1137,19 @@
       }, sleepTimerMinutes * 60 * 1000)
       showToast(`Sleep timer · ${sleepTimerMinutes} min`)
     } else showToast('Sleep timer off')
+  }
+
+  // A phone may send a track with no artwork; the desktop must still play it.
+  function remotePlayable(track) {
+    if (!track || typeof track !== 'object') return null
+    const videoId = track.videoId || track.id
+    return normalizePlayable({
+      ...track,
+      id: videoId,
+      videoId,
+      artist: track.artist || 'YouTube Music',
+      thumbnail: track.thumbnail || track.artwork || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : ''),
+    })
   }
 
   function playQueue(tracks, index = 0) {
@@ -1000,6 +1198,70 @@
     apiFetch(`/api/media/prepare?videoId=${encodeURIComponent(videoId)}`).catch(() => {})
   }
 
+  // A dead or refused track must never freeze playback. Skip it, but stop the
+  // cascade after a short run of failures: that is the network, not the track.
+  let skipStreak = 0
+  let skipStreakTimer = null
+  // A dead video is repaired, not just skipped: find the same song again and
+  // keep the position, so a removed upload never breaks the flow.
+  const REPAIR_KEY = 'ymt.repairs'
+  function readRepairs() { try { return JSON.parse(localStorage.getItem(REPAIR_KEY) || '{}') } catch { return {} } }
+  function rememberRepair(fromId, track) {
+    try { const map = readRepairs(); map[fromId] = { ...track, replacedFrom: fromId, replacedAt: Date.now() }; localStorage.setItem(REPAIR_KEY, JSON.stringify(map)) } catch { /* storage */ }
+  }
+  async function findReplacement(deadTrack) {
+    if (!deadTrack?.videoId) return null
+    try {
+      const response = await apiFetch('/api/tracks/repair', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ video_id: deadTrack.videoId, title: deadTrack.title, artist: deadTrack.artist, duration: deadTrack.duration }),
+      })
+      const data = await response.json()
+      return data?.found && data.replacement?.videoId ? data.replacement : null
+    } catch { return null }
+  }
+  async function repairAndPlay(deadTrack) {
+    const replacement = await findReplacement(deadTrack)
+    if (!replacement) { advancePastFailure('Skipped a track that is no longer available'); return }
+    const fixed = { ...replacement, replacedFrom: deadTrack.videoId, replacedTitle: deadTrack.title }
+    rememberRepair(deadTrack.videoId, fixed)
+    showToast(`Same song, new source: ${fixed.title || 'found'}`)
+    replaceNowPlaying(fixed)
+  }
+  // Check the next two tracks while the current one plays. Dead ones are
+  // repaired in place, so the queue never hits silence.
+  async function checkAhead() {
+    // SoundCloud ids are not YouTube ids: the health probe cannot read them.
+    const upcoming = activeQueue.upNext.slice(0, 2).filter(track => track?.videoId && track.source !== 'soundcloud')
+    if (!upcoming.length) return
+    try {
+      const response = await apiFetch('/api/tracks/health', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ video_ids: upcoming.map(track => track.videoId), probe: true }),
+      })
+      const data = await response.json()
+      if (!response.ok || !data?.results) return
+      for (const track of upcoming) {
+        if (data.results[track.videoId]?.status !== 'gone') continue
+        const replacement = await findReplacement(track)
+        if (replacement) {
+          rememberRepair(track.videoId, replacement)
+          replaceUpcoming(track.videoId, { ...replacement, replacedFrom: track.videoId })
+        } else removeUpcoming(track.videoId)
+      }
+    } catch { /* the pre-check is best effort */ }
+  }
+  function advancePastFailure(reason) {
+    skipStreak += 1
+    clearTimeout(skipStreakTimer)
+    skipStreakTimer = setTimeout(() => { skipStreak = 0 }, 15000)
+    if (skipStreak > 4) { skipStreak = 0; showToast('Several tracks could not be played. Check your connection.'); return false }
+    showToast(reason || 'Track unavailable')
+    if (!activeQueue.upNext.length) return false
+    selectNext()
+    return true
+  }
+
   async function playTrack(track, index = 0, playlist = full) {
     track = normalizePlayable(track)
     if (!track) return
@@ -1008,7 +1270,7 @@
     const gaplessHandoff = audio.gapFilled && track.videoId === activeQueue.nowPlaying?.videoId
     currentTrack = track; currentIndex = index; listenRecorded = false; preloadedTrackId = null; loadingTrack = true; isPlaying = true
     prepareTheatreMedia(track)
-    publishRemoteState()
+    publishRemoteState(gaplessHandoff ? 'song-crossfade' : 'song')
     notifyPartyTrackStarted(track)
     // Unified audio-state lock: abort any in-flight stream fetch and clear both
     // media buffers before the new request can resolve. A gapless handoff is
@@ -1034,9 +1296,22 @@
       loadingTrack = false
       return
     }
+    if (track.source === 'soundcloud') {
+      // SoundCloud audio comes from our own backend, which joins the parts.
+      audio.src = apiUrl(`/api/soundcloud/audio/${encodeURIComponent(streamTrackId)}`)
+      audio.dataset.loadedTrackId = track.videoId
+      audio.load()
+      loadingTrack = false
+      const playPromise = audio.play()
+      if (playPromise !== undefined) playPromise.catch(error => console.warn('Playback deferred or blocked:', error))
+      isPlaying = true
+      return
+    }
     try {
+      const reqStart = performance.now()
       const response = await apiFetch(`/api/stream/${encodeURIComponent(streamTrackId)}?quality=${get(settings).quality}`, { signal: abortController.signal })
       if (requestId !== playbackRequest) return
+      syncLog(`req stream track=${streamTrackId} status=${response.status} ms=${Math.round(performance.now() - reqStart)}`)
       const status = response.status
       let data = null
       try { data = await response.json() } catch { data = null }
@@ -1052,7 +1327,7 @@
       // is a transient backend condition, not a refusal of this track — advancing
       // would only cascade through the queue on a dead proxy.
       if (!data) throw Object.assign(Error(`Stream unavailable (HTTP ${status})`), { transient: true })
-      if (!response.ok || data.error) { console.error("Stream resolution failed:", data.error); throw Error(data.error || 'Could not resolve audio stream.') }
+      if (!response.ok || data.error) { console.error("Stream resolution failed:", data.error); throw Object.assign(Error(data.error || 'Could not resolve audio stream.'), { gone: status === 410 || data.gone === true }) }
       // Hard mismatch guard: a plain YouTube track must come back with its own
       // video id. Canonical/remote routing legitimately resolves to a different
       // source id, so the check only applies to direct YouTube requests.
@@ -1068,17 +1343,27 @@
       if (restoring && restoring.videoId === track.videoId) { audio.currentTime = Math.max(0, restoring.position || 0); restoring = null; isPlaying = false } else {
         const playPromise = audio.play()
         if (playPromise !== undefined) playPromise.catch(error => console.warn('Playback deferred or blocked:', error))
+        // A track that starts proves the resolver and stream are healthy again.
+        skipStreak = 0
+        clearTimeout(skipStreakTimer)
         isPlaying = true
+        // Look ahead while this plays: a dead track is repaired before its slot.
+        setTimeout(checkAhead, 4000)
       }
     } catch (error) {
       if (requestId !== playbackRequest) return
       console.error('playTrack failed:', error)
       isPlaying = false
+      // Clear the marker so a second try with the same song can load it again.
+      audio.dataset.track = null
+      // The backend answers 410 for tracks YouTube no longer serves. Skip those
+      // at once instead of leaving a silent, paused player behind.
+      if (error?.gone) { repairAndPlay(track); return }
       // Rate limits and dead proxies are transient: never auto-advance through
       // them, or a single skip could silently drain the entire queue. Only
       // definite refusals (resolver errors, format failures, mismatches) skip.
-      if (!error?.transient && activeQueue.upNext.length) selectNext()
-      showToast(error?.transient ? error.message : 'Track unavailable')
+      if (error?.transient) { showToast(error.message); return }
+      advancePastFailure('Track unavailable')
     } finally {
       if (requestId === playbackRequest) loadingTrack = false
     }
@@ -1106,7 +1391,7 @@
   $: audio.setNormalize(!!$settings.volumeNormalize)
   async function refreshAfterAuth() { try { await Promise.all([loadPlaylists(), loadDiscovery()]) } catch { /* refresh is best-effort */ } }
   async function reauthenticate() {
-    if (!confirm('Disconnect your YouTube Music account? You can reconnect by pasting browser.json again.')) return
+    if (!confirm('Disconnect your YouTube Music account? You can reconnect with one click.')) return
     try {
       const response = await apiFetch('/api/auth/logout', { method: 'POST' })
       if (!response.ok) throw Error()
@@ -1123,10 +1408,11 @@
   async function preloadNext() {
     if (activeQueue.repeat === 'one') return
     const nextTrack = activeQueue.upNext?.[0]
-    if (!nextTrack?.videoId) return
+    if (!nextTrack?.videoId || nextTrack.source === 'soundcloud') return
     try {
       const response = await apiFetch(`/api/stream/${nextTrack.videoId}?quality=${get(settings).quality}`)
       const data = await response.json()
+      if (data?.gone) { removeUpcoming(nextTrack.videoId); return }
       if (!data.error && data.url) audio.preload(data.url, nextTrack.videoId)
     } catch { /* preloading the next track is best-effort */ }
   }
@@ -1146,6 +1432,16 @@
         if (announce) showToast('♪ Continuing with similar songs')
       }
     } catch { if (announce) showToast('Radio unavailable') } finally { radioFilling = false }
+  }
+  function setSearchSource(next) {
+    const wanted = next === 'soundcloud' ? 'soundcloud' : 'youtube'
+    if (wanted === searchSource) return
+    searchSource = wanted
+    try { localStorage.setItem('ytm.searchSource', searchSource) } catch { /* storage is optional */ }
+    // Drop the other source's rows so a failed SoundCloud call never shows YouTube results.
+    searchResults = []
+    if (searchQuery.trim()) searchChanged(searchQuery)
+    else { searchResults = []; searchError = '' }
   }
   function searchChanged(valueOrEvent) {
     const input = typeof valueOrEvent === 'string' ? null : valueOrEvent?.currentTarget
@@ -1170,7 +1466,8 @@
       try { localStorage.setItem('ytm.view', 'search') } catch { /* storage is optional */ }
     }
     tick().then(() => input?.focus()).catch(() => {})
-    const cached = searchCache.get(query.toLowerCase())
+    const cacheKey = `${searchSource}:${query.toLowerCase()}`
+    const cached = searchCache.get(cacheKey)
     if (cached && Date.now() - cached.time < SEARCH_CACHE_TTL) {
       searchResults = cached.results
       searching = false
@@ -1179,13 +1476,23 @@
     searching = true
     searchTimer = setTimeout(async () => {
       try {
-        const response = await apiFetch(`/api/search?q=${encodeURIComponent(query)}`)
+        const source = searchSource
+        const response = source === 'soundcloud'
+          ? await apiFetch(`/api/soundcloud/search?q=${encodeURIComponent(query)}&limit=30`)
+          : await apiFetch(`/api/search?q=${encodeURIComponent(query)}`)
         const data = await response.json()
-        if (requestId !== searchRequest) return
-        if (!response.ok || data.error) throw Error(data.error || `Search failed (${response.status})`)
+        if (requestId !== searchRequest || source !== searchSource) return
+        if (!response.ok || data.error) {
+          throw Error(source === 'soundcloud' ? 'SoundCloud unavailable' : (data.error || `Search failed (${response.status})`))
+        }
         // Keep the previous result set visible until this response succeeds.
-        searchResults = Array.isArray(data.results) ? data.results : []
-        searchCache.set(query.toLowerCase(), { time: Date.now(), results: searchResults })
+        searchResults = source === 'soundcloud'
+          ? (Array.isArray(data.songs) ? data.songs : []).map(item => ({
+              ...item, type: 'song', source: 'soundcloud',
+              id: item.id || item.videoId, videoId: item.videoId || item.id,
+            }))
+          : (Array.isArray(data.results) ? data.results : [])
+        searchCache.set(cacheKey, { time: Date.now(), results: searchResults })
       } catch (error) {
         if (requestId !== searchRequest) return
         console.error('Search failed:', error)
@@ -1271,7 +1578,7 @@
     // Space toggles playback from anywhere except inputs and focused buttons
     // (a focused button already activates natively, so intercepting it would
     // double-fire).
-    if (event.key === ' ' && currentTrack && !['INPUT', 'TEXTAREA', 'BUTTON', 'SELECT'].includes(event.target.tagName)) { event.preventDefault(); togglePlay() }
+    if (event.key === ' ' && currentTrack && !['INPUT', 'TEXTAREA', 'BUTTON', 'SELECT'].includes(event.target.tagName)) { event.preventDefault(); togglePlay('key') }
   }
   let dragActive = false
   // Native Tauri window chrome: file-drop staging overlay and tray menu events.
@@ -1288,14 +1595,15 @@
         if (audioFiles.length) showToast(`Staged ${audioFiles.length} audio ${audioFiles.length === 1 ? 'file' : 'files'} for your library`)
         else showToast('No audio files in that drop')
       }).catch(() => {})
-      listen('tray-toggle-play', () => togglePlay())
+      listen('tray-toggle-play', () => togglePlay('tray'))
       listen('tray-next', () => next())
       listen('tray-prev', () => previous())
     } catch { /* browser mode: desktop chrome is optional */ }
   }
   async function createPlaylist() { if (!newTitle.trim()) return; try { const response = await apiFetch('/api/playlist/create', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({title:newTitle, description:newDescription})}); const data = await response.json(); if (!response.ok || data.error) throw Error(data.error); playlists = [{id:data.id, title:newTitle.trim(), count:0, thumbnail:null}, ...playlists]; showCreate = false; newTitle = ''; newDescription = ''; showToast('Playlist created') } catch (error) { showToast('Could not create playlist') } }
-  function togglePlay() {
+  function togglePlay(source = 'tap') {
     if (!audio || !currentTrack) return
+    syncLog(`ui-toggle src=${source} playing=${isPlaying ? 1 : 0} loading=${loadingTrack ? 1 : 0} ${audio.describe()}`)
     pulsePlay()
     // Optimistic, same-tick feedback: swap the icon before the media element
     // reports its handshake, and wake the audio pipeline inside the gesture.
@@ -1305,9 +1613,11 @@
       audio.pause()
     } else {
       isPlaying = true
+      // A failed load leaves no source mounted, so play() alone can never sound.
+      if (currentTrack && !audio.dataset.loadedTrackId) { audio.dataset.track = null; playTrack(currentTrack, currentIndex); publishRemoteState('toggle'); return }
       audio.play().catch(error => { isPlaying = false; authError = error.message })
     }
-    publishRemoteState()
+    publishRemoteState('toggle')
   }
   function next() { if (activeQueue.repeat === 'one' && currentTrack) { seekTo(0); const playPromise = audio.play(); if (playPromise !== undefined) playPromise.catch(error => console.warn('Playback deferred or blocked:', error)); return } if (duration > 0 && currentTime > 0) reportEvent(duration - currentTime <= duration * 0.2 ? 'completed' : (currentTime < 30 ? 'skipped' : null)); if (activeQueue.upNext.length) { selectNext(); return } if (activeQueue.repeat === 'all' && activeQueue.history.length) { seed([...activeQueue.history, activeQueue.nowPlaying], 0); return } if ($settings.autoRadio !== false && currentTrack) radioTopup(currentTrack, true).then(() => { if (activeQueue.upNext.length) selectNext() }) }
   function previous() { if (audio?.currentTime > 3) seekTo(0); else selectPrevious() }
@@ -1326,7 +1636,8 @@
     // Playback reporting: tell YouTube Music's watch history we played this
     // track so the recommendation engine learns from actual listening. The
     // scrobble uses the same authenticated session as every other call.
-    if ($settings.scrobble !== false && currentTrack.videoId && currentTrack.source !== 'soundcloud') {
+    // Opt-in only: scrobbling is off until the listener turns it on.
+    if ($settings.scrobble === true && currentTrack.videoId && currentTrack.source !== 'soundcloud') {
       apiFetch('/api/scrobble', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({video_id: currentTrack.videoId}) }).catch(() => {})
     }
     loadDiscovery().catch(() => {})
@@ -1341,37 +1652,67 @@
   function seekTo(value) {
     const nextTime = Number(value)
     if (!Number.isFinite(nextTime)) return
-    if (audio) audio.currentTime = nextTime
-    currentTime = nextTime
-    publishRemoteState()
+    const total = Number.isFinite(duration) ? duration : 0
+    const target = Math.max(0, total ? Math.min(nextTime, total) : nextTime)
+    if (audio) audio.currentTime = target
+    currentTime = target
+    publishRemoteState('seek')
   }
   function seek(event) { seekTo(event.currentTarget.value) }
   function setVolume(event) {
     volume = Number(event.currentTarget.value)
     if (audio) audio.volume = volume
     savePlayerState()
-    publishRemoteState()
+    publishRemoteState('volume')
   }
   // Media Session API: physical media keys (Play/Pause/Next/Previous) control the
   // app in the browser and inside the Tauri webview (WebView2 supports it).
   function wireMediaSession() {
     if (!('mediaSession' in navigator)) return
-    const updateMetadata = () => {
+    // The card is rebuilt only when the song changes; a new one on every tick
+    // makes the lock screen flicker or drop its buttons.
+    let metadataId = null
+    const paintPosition = () => {
+      if (!navigator.mediaSession.setPositionState) return
+      const total = Number.isFinite(duration) ? duration : 0
+      if (!(total > 0)) return
       try {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: clean(currentTrack?.title) || '',
-          artist: clean(currentTrack?.artist) || '',
-          album: clean(currentTrack?.album) || '',
-          artwork: currentTrack?.thumbnail ? [{ src: currentTrack.thumbnail, sizes: '512x512' }] : [],
+        navigator.mediaSession.setPositionState({
+          duration: total,
+          position: Math.min(Math.max(Number(audio?.currentTime) || 0, 0), total),
+          playbackRate: 1,
         })
-        navigator.mediaSession.setPositionState?.({ duration: duration || 0, position: Math.min(currentTime || 0, duration || 0), playbackRate: 1 })
-      } catch { /* MediaMetadata is best-effort */ }
+      } catch { /* state not ready */ }
     }
-    navigator.mediaSession.setActionHandler('play', () => { if (!isPlaying) togglePlay() })
-    navigator.mediaSession.setActionHandler('pause', () => { if (isPlaying) togglePlay() })
+    const updateMetadata = () => {
+      const id = currentTrack?.videoId || currentTrack?.id || ''
+      if (id !== metadataId) {
+        metadataId = id
+        try {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: clean(currentTrack?.title) || '',
+            artist: clean(currentTrack?.artist) || '',
+            album: clean(currentTrack?.album) || '',
+            artwork: currentTrack?.thumbnail ? [{ src: currentTrack.thumbnail, sizes: '512x512' }] : [],
+          })
+        } catch { /* MediaMetadata is best-effort */ }
+      }
+      try { navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused' } catch { /* ignore */ }
+      paintPosition()
+    }
+    const seekBy = (delta) => {
+      const total = Number.isFinite(duration) ? duration : 0
+      const from = Number(audio?.currentTime) || 0
+      seekTo(Math.max(0, total ? Math.min(from + delta, total) : from + delta))
+    }
+    navigator.mediaSession.setActionHandler('play', () => { if (!isPlaying) togglePlay('media') })
+    navigator.mediaSession.setActionHandler('pause', () => { if (isPlaying) togglePlay('media') })
+    navigator.mediaSession.setActionHandler('stop', () => { if (isPlaying) togglePlay('media') })
     navigator.mediaSession.setActionHandler('nexttrack', next)
     navigator.mediaSession.setActionHandler('previoustrack', previous)
-    navigator.mediaSession.setActionHandler('seekto', (details) => { if (details.seekTime != null) seekTo(details.seekTime) })
+    navigator.mediaSession.setActionHandler('seekbackward', (details) => seekBy(-((details && details.seekOffset) || 10)))
+    navigator.mediaSession.setActionHandler('seekforward', (details) => seekBy((details && details.seekOffset) || 10))
+    navigator.mediaSession.setActionHandler('seekto', (details) => { if (details && details.seekTime != null) seekTo(details.seekTime) })
     window.__updateMediaSession = updateMetadata
     updateMetadata()
   }
@@ -1389,15 +1730,32 @@
       queue.set(savedQueue)
     }
     window.addEventListener('pagehide', savePlayerState)
+    document.addEventListener('visibilitychange', () => syncLog(`ui-vis hidden=${document.hidden ? 1 : 0} playing=${isPlaying ? 1 : 0} ${audio.describe()}`))
     window.addEventListener('resize', refreshQueueInset)
     window.addEventListener('pointerdown', dismissQueueFromOutside, true)
     wireMediaSession()
     audio.addEventListener('play', () => { isPlaying = true; prepareTheatreMedia(currentTrack); syncPip(); window.__updateMediaSession?.() })
-    audio.addEventListener('pause', () => { if (!loadingTrack) isPlaying = false; savePlayerState(); syncPip(); window.__updateMediaSession?.() })
-    audio.addEventListener('timeupdate', () => { currentTime = audio.currentTime; if (currentTime >= 30) recordListen(); const now = Date.now(); if (now - lastPersist > 5000) { lastPersist = now; savePlayerState() } const upcoming = activeQueue.upNext?.[0]; if (upcoming?.videoId && preloadedTrackId !== upcoming.videoId && duration > 0 && duration - currentTime <= crossfadeLead()) { preloadedTrackId = upcoming.videoId; preloadNext() } syncPip(); window.__updateMediaSession?.() })
+    audio.addEventListener('pause', () => { syncLog(`app-pause loading=${loadingTrack ? 1 : 0} playing=${isPlaying ? 1 : 0} hidden=${document.hidden ? 1 : 0}`); if (!loadingTrack) isPlaying = false; savePlayerState(); syncPip(); window.__updateMediaSession?.() })
+    audio.addEventListener('timeupdate', () => { currentTime = audio.currentTime; publishRemoteState('timeupdate'); if (currentTime >= 30) recordListen(); const now = Date.now(); if (now - lastPersist > 5000) { lastPersist = now; savePlayerState() } const upcoming = activeQueue.upNext?.[0]; if (upcoming?.videoId && preloadedTrackId !== upcoming.videoId && duration > 0 && duration - currentTime <= crossfadeLead()) { preloadedTrackId = upcoming.videoId; preloadNext() } syncPip(); window.__updateMediaSession?.() })
     audio.addEventListener('loadedmetadata', () => { duration = audio.duration; syncPip(); window.__updateMediaSession?.() })
-    audio.addEventListener('ended', () => { reportEvent('completed'); savePlayerState(); next() })
-    audio.addEventListener('error', () => { if (loadingTrack || justSwitched || !currentTrack) return; showToast('Playback stalled'); if (activeQueue.upNext.length) selectNext() })
+    audio.addEventListener('ended', () => {
+      reportEvent('completed'); savePlayerState()
+      // A 30 second SoundCloud preview is not the whole song: stop here.
+      if (currentTrack?.stream === 'preview') { isPlaying = false; showToast('30s preview ended'); return }
+      next()
+    })
+    // A media error after the source was mounted means the stream itself is
+    // dead. Chrome fires this within milliseconds for a 410 proxy response,
+    // which the old justSwitched guard swallowed — leaving the player paused.
+    audio.addEventListener('error', () => {
+      if (loadingTrack || !currentTrack) return
+      const failedTrack = currentTrack.videoId
+      const settle = justSwitched ? 1600 : 0
+      setTimeout(() => {
+        if (loadingTrack || currentTrack?.videoId !== failedTrack) return
+        advancePastFailure('Playback stalled. Skipping.')
+      }, settle)
+    })
     // Audio element integrity check: if the hardware ever starts playing a track
     // different from what the UI is showing, halt it and resync instead of
     // letting the wrong song play under the wrong metadata.
@@ -1410,13 +1768,13 @@
       audio.dataset.loadedTrackId = expected
       playTrack(currentTrack, 0)
     })
-    queueUnsubscribe = queue.subscribe(value => { activeQueue = value; currentTrack = value.nowPlaying; persistQueue(value); publishRemoteState(); if (trackKey(value.nowPlaying) !== companionForId) checkCompanionVideo(value.nowPlaying); if (value.nowPlaying && value.nowPlaying.videoId !== audio.dataset.track) { audio.dataset.track = value.nowPlaying.videoId; playTrack(value.nowPlaying, 0); extractAccent(value.nowPlaying) } if (value.nowPlaying?.videoId !== recommendationForId) loadRecommendations(value.nowPlaying); if (value.nowPlaying?.videoId !== discoverForId) loadDiscover(value.nowPlaying); if ($settings.autoRadio !== false && value.upNext.length <= 2 && !radioFilling && (value.nowPlaying || value.upNext[0])) { clearTimeout(radioTopupTimer); radioTopupTimer = setTimeout(() => { if ($settings.autoRadio !== false && activeQueue.upNext.length <= 2 && !radioFilling) radioTopup(activeQueue.upNext.at(-1) || activeQueue.nowPlaying) }, 1200) } syncPip(); window.__updateMediaSession?.() })
+    queueUnsubscribe = queue.subscribe(value => { activeQueue = value; currentTrack = value.nowPlaying; persistQueue(value); publishRemoteState('queue'); if (trackKey(value.nowPlaying) !== companionForId) checkCompanionVideo(value.nowPlaying); if (value.nowPlaying && value.nowPlaying.videoId !== audio.dataset.track) { audio.dataset.track = value.nowPlaying.videoId; playTrack(value.nowPlaying, 0); extractAccent(value.nowPlaying) } if (value.nowPlaying?.videoId !== recommendationForId) loadRecommendations(value.nowPlaying); if (value.nowPlaying?.videoId !== discoverForId) loadDiscover(value.nowPlaying); if ($settings.autoRadio !== false && value.upNext.length <= 2 && !radioFilling && (value.nowPlaying || value.upNext[0])) { clearTimeout(radioTopupTimer); radioTopupTimer = setTimeout(() => { if ($settings.autoRadio !== false && activeQueue.upNext.length <= 2 && !radioFilling) radioTopup(activeQueue.upNext.at(-1) || activeQueue.nowPlaying) }, 1200) } syncPip(); window.__updateMediaSession?.() })
     unsubscribe = openPlaylist.subscribe(value => { if (value === null) full = null })
     // Restore the active view and session status immediately from localStorage
     // so a refresh doesn't reset the UI while the health probe is in flight.
     const savedViewRaw = localStorage.getItem('ytm.view')
     const savedView = savedViewRaw === 'all' ? 'home' : savedViewRaw
-    if (['home', 'recent', 'favorites', 'discover', 'stats'].includes(savedView)) homeView = savedView
+    if (['home', 'recent', 'favorites', 'discover', 'playlists', 'offline', 'stats', 'updates'].includes(savedView)) homeView = savedView
     const savedSession = localStorage.getItem('ytm.session')
     if (savedSession) sessionState = savedSession
     startRemoteSync()
@@ -1450,24 +1808,30 @@
       // offline notices handle reconciliation instead of a full-screen gate.
     } finally { checking = false }
   })
-  onDestroy(() => { unsubscribe?.(); queueUnsubscribe?.(); mixController.cancel(); clearTimeout(toastTimer); clearTimeout(justSwitchTimer); clearTimeout(remotePublishTimer); clearTimeout(searchTimer); clearTimeout(radioTopupTimer); clearTimeout(sleepTimerId); clearInterval(remotePollTimer); clearInterval(partyPollTimer); remoteExecutedCommandIds.clear(); window.removeEventListener('pagehide', savePlayerState)
+  onDestroy(() => { unsubscribe?.(); queueUnsubscribe?.(); mixController.cancel(); clearTimeout(toastTimer); clearTimeout(justSwitchTimer); clearTimeout(remotePublishTimer); clearTimeout(searchTimer); clearTimeout(radioTopupTimer); clearTimeout(sleepTimerId); clearInterval(remotePollTimer); clearInterval(partyPollTimer); remoteWaitActive = false; remoteWaitAbort?.abort(); remoteExecutedCommandIds.clear(); window.removeEventListener('pagehide', savePlayerState)
     window.removeEventListener('resize', refreshQueueInset)
-    window.removeEventListener('pointerdown', dismissQueueFromOutside, true); audio?.pause() })
+    window.removeEventListener('pointerdown', dismissQueueFromOutside, true); stopChromePoll(); audio?.pause() })
 </script>
 
 <svelte:window on:keydown={handleGlobalKeydown} />
 
 <main class="app-root" class:with-player={currentTrack} class:home-shell={!checking && authenticated && !artistData && !albumData && !full}>
   {#if checking}<section class="loading"><span class="spinner"></span><p>Checking your account…</p></section>
-  {:else if !authenticated}<section class="setup" aria-labelledby="setup-title"><div class="setup-mark">♫</div><h1 id="setup-title">Connect your YouTube Music</h1><div class="setup-tabs" role="tablist"><button role="tab" class:active={setupTab === 'oauth'} aria-selected={setupTab === 'oauth'} on:click={() => setupTab = 'oauth'}>Connect with Google</button><button role="tab" class:active={setupTab === 'paste'} aria-selected={setupTab === 'paste'} on:click={() => setupTab = 'paste'}>Paste credentials</button></div>
-    {#if setupTab === 'oauth'}<div class="oauth-flow"><ol class="oauth-steps"><li>Create an OAuth client in <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Google Cloud Console</a> (type <strong>TVs and Limited Input devices</strong>, YouTube Data API v3 enabled) and paste its ID and secret:</li></ol><div class="oauth-fields"><input bind:value={oauthClientId} placeholder="Client ID" aria-label="OAuth client ID" autocomplete="off" /><input bind:value={oauthClientSecret} type="password" placeholder="Client secret" aria-label="OAuth client secret" autocomplete="off" /><button class="connect" disabled={oauthBusy || !oauthClientId.trim() || !oauthClientSecret.trim()} on:click={oauthStart}>{oauthBusy ? 'Starting…' : 'Start'}</button></div>
-      {#if oauthDevice}<ol class="oauth-steps" start="2"><li>Open <a href={oauthDevice.verification_url + '?user_code=' + oauthDevice.user_code} target="_blank" rel="noreferrer">{oauthDevice.verification_url}</a> and enter code <strong class="user-code">{oauthDevice.user_code}</strong></li><li>After approving, click below:</li></ol><button class="connect" disabled={oauthBusy} on:click={oauthFinish}>{oauthBusy ? 'Connecting…' : 'I approved — connect me'}</button>{/if}
-      {#if oauthError}<p class="error" role="alert">{oauthError}</p>{/if}</div>
-    {:else}<p class="intro">Paste your <code>browser.json</code> contents or raw authentication headers to load your library.</p><textarea bind:value={authText} placeholder="Paste browser.json or request headers here…" aria-label="YouTube Music authentication data"></textarea>{#if authError}<p class="error" role="alert">{authError}</p>{/if}<button class="connect" disabled={connecting || !authText.trim()} on:click={connect}>{connecting ? 'Connecting…' : 'Connect Account'}</button>{/if}</section>
+  {:else if !authenticated}<section class="setup welcome" aria-labelledby="setup-title">
+    <header class="welcome-bar"><span class="welcome-brand"><span class="welcome-mark">♫</span> myriddim</span><button class="welcome-gear" on:click={() => settingsOpen = true} aria-label="Settings" title="Settings">⚙</button></header>
+    <div class="welcome-hero"><h1 id="setup-title">Let’s get your music in here</h1><p class="welcome-sub">One button. Chrome opens, you sign in to YouTube if you are not already, and your home feed, playlists, likes and lyrics appear here. Nothing to copy, nothing to paste.</p></div>
+    <div class="welcome-action">
+      <button class="welcome-connect" on:click={startChromeLogin} disabled={chromeBusy}><span class="welcome-connect-mark" aria-hidden="true">▶</span>{chromeState === 'starting' ? 'Opening Chrome…' : chromeState === 'connecting' ? 'Signing you in…' : chromeBusy ? 'Waiting for Chrome…' : 'Connect with Chrome'}</button>
+      {#if chromeBusy}<button class="welcome-cancel" on:click={cancelChromeLogin}>Cancel</button>{/if}
+    </div>
+    {#if chromeMessage}<p class="welcome-status" class:warn={chromeState === 'error' || chromeState === 'closed' || chromeState === 'timeout'} role="status">{chromeMessage}</p>{/if}
+    {#if authError}<p class="error" role="alert">{authError}</p>{/if}
+    <footer class="welcome-foot"><span>Chrome or Edge · everything stays on this computer</span><span class="welcome-dot">·</span><button class="welcome-link" on:click={() => settingsOpen = true}>Settings</button></footer>
+  </section>
   {:else}  <svelte:component this={activeShell} homeView={homeView} searchQuery={searchQuery} onSearchChanged={searchChanged} searchSuggestions={searchResults.slice(0, 6)} searchSuggestionIndex={searchSuggestionIndex} onSearchSuggestion={selectSearchSuggestion} onViewChange={setHomeView} onCreatePlaylist={() => showCreate = true} onOpenSmartCreator={() => showSmartModal = true} onOpenSettings={() => settingsOpen = true} playlists={playlists} onOpenPlaylist={open}>
     {#if artistData}<ArtistPage data={artistData} track={currentTrack} favorite={favoriteArtists.some(item => item.id === artistData?.browseId)} onToggleFavorite={() => toggleFavoriteArtist({ id: artistData?.browseId, name: artistData?.name, thumbnail: artistData?.thumbnail })} onPlay={(tracks) => tracks?.[0] && playQueue(tracks)} onTrack={(tracks, index) => playQueue(tracks, index)} onOpenAlbum={openAlbum} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} onClose={() => artistData = null} />
     {:else if albumData}<AlbumPage data={albumData} track={currentTrack} onPlay={(tracks) => tracks?.[0] && playQueue(tracks)} onTrack={(tracks, index) => playQueue(tracks, index)} onOpenArtist={(id, name) => openArtistEntity(id, name)} onOpenArtistEntity={openArtistEntity} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} onClose={() => albumData = null} />
-    {:else if full}<div in:fade={{ duration: 200 }} out:fade={{ duration: 120 }}><SongPage playlist={full} track={currentTrack} onTrack={(track, index) => { if (activeQueue.nowPlaying?.videoId === track.videoId) togglePlay(); else { seed(full.tracks, index) } }} onPlay={() => full?.tracks?.[0] && playQueue(full.tracks)} onShuffle={() => playQueueShuffled(full?.tracks)} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} onRemoveTrack={removeTrackFromPlaylist} /></div>    {:else}{#key homeView}<HomeView embedded searchQuery={searchQuery} onSearchChanged={searchChanged} searchResults={searchResults} searching={searching} searchError={searchError} homeView={homeView} onViewChange={setHomeView} sessionState={sessionState} sessionBannerDismissed={sessionBannerDismissed} onReconnect={reauthenticate} onDismissSession={() => sessionBannerDismissed = true} libraryCached={libraryCached} onDismissOffline={() => libraryCached = false} playlists={playlists} playlistsError={playlistsError} playlistsLoaded={playlistsLoaded} onRetryPlaylists={loadPlaylists} onOpenPlaylist={open} onCreatePlaylist={() => showCreate = true} onOpenSmartCreator={() => showSmartModal = true} onOpenSettings={() => settingsOpen = true} smartPlaylists={smartPlaylists} smartPlaylistsLoading={smartPlaylistsLoading} smartPlaylistsError={smartPlaylistsError} onRefreshSmart={loadSmartPlaylists} onOpenSmartPlaylist={openSmartPlaylist} stats={stats} quickPicks={quickPicks} smartMix={smartMix} recommendations={recommendations} currentTrack={currentTrack} recommendationLoading={recommendationLoading} upNext={activeQueue.upNext} history={activeQueue.history} persistentHistory={persistentHistory} currentTime={currentTime} duration={duration} isPlaying={isPlaying} volume={volume} loading={loadingTrack} onToggle={togglePlay} onOpenQueue={() => queueOpen = true} onOpenTheatre={() => theatreOpen = true} onOpenArtistEntity={openArtistEntity} onOpenAlbumEntity={openAlbumEntity} likedTracks={likedTracks} likedLoading={likedLoading} likedError={likedError} onRetryLiked={loadLiked} onPlayQueue={playQueue} onPlayTracks={playQueue} onSaveStatsPlaylist={saveQueueAsPlaylist} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} onOpenBrowse={openBrowse} onArtworkLoad={extractAccent} moods={moods} activeMood={activeMood} moodPlaylists={moodPlaylists} moodLoading={moodLoading} onOpenMood={openMood} onOpenMoodPlaylist={(item) => item.browseId && open({id: item.browseId, title: item.title})} discoverTracks={discoverTracks} discoverLoading={discoverLoading} favoriteArtists={[...mixerArtists, ...favoriteArtists]} rotationTracks={rotationTracks} recentPlaylists={recentPlaylists} ytmShelves={ytmShelves} ytmFeedLoading={ytmFeedLoading} onRetryYtmFeed={loadYtmFeed} onOpenRecentPlaylist={(item) => item?.id && open({id: item.id, title: item.title})} onCompileArtistMix={compileArtistMix}/>{/key}
+    {:else if full}<div in:fade={{ duration: 200 }} out:fade={{ duration: 120 }}><SongPage playlist={full} track={currentTrack} onTrack={(track, index) => { if (activeQueue.nowPlaying?.videoId === track.videoId) togglePlay(); else { seed(full.tracks, index) } }} onPlay={() => full?.tracks?.[0] && playQueue(full.tracks)} onShuffle={() => playQueueShuffled(full?.tracks)} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} onRemoveTrack={removeTrackFromPlaylist} /></div>    {:else}{#key homeView}<HomeView embedded searchQuery={searchQuery} onSearchChanged={searchChanged} searchResults={searchResults} searching={searching} searchError={searchError} searchSource={searchSource} onSourceChange={setSearchSource} homeView={homeView} onViewChange={setHomeView} sessionState={sessionState} sessionBannerDismissed={sessionBannerDismissed} onReconnect={() => { authenticated = false; sessionBannerDismissed = false }} onDismissSession={() => sessionBannerDismissed = true} libraryCached={libraryCached} onDismissOffline={() => libraryCached = false} playlists={playlists} playlistsError={playlistsError} playlistsLoaded={playlistsLoaded} onRetryPlaylists={loadPlaylists} onOpenPlaylist={open} onCreatePlaylist={() => showCreate = true} onOpenSmartCreator={() => showSmartModal = true} onOpenSettings={() => settingsOpen = true} smartPlaylists={smartPlaylists} smartPlaylistsLoading={smartPlaylistsLoading} smartPlaylistsError={smartPlaylistsError} onRefreshSmart={loadSmartPlaylists} onOpenSmartPlaylist={openSmartPlaylist} stats={stats} quickPicks={quickPicks} smartMix={smartMix} recommendations={recommendations} currentTrack={currentTrack} recommendationLoading={recommendationLoading} upNext={activeQueue.upNext} history={activeQueue.history} persistentHistory={persistentHistory} currentTime={currentTime} duration={duration} isPlaying={isPlaying} volume={volume} loading={loadingTrack} onToggle={togglePlay} onOpenQueue={() => queueOpen = true} onOpenTheatre={() => theatreOpen = true} onOpenArtistEntity={openArtistEntity} onOpenAlbumEntity={openAlbumEntity} likedTracks={likedTracks} likedLoading={likedLoading} likedError={likedError} onRetryLiked={loadLiked} onPlayQueue={playQueue} onPlayTracks={playQueue} onSaveStatsPlaylist={saveQueueAsPlaylist} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} onOpenBrowse={openBrowse} onArtworkLoad={extractAccent} moods={moods} activeMood={activeMood} moodPlaylists={moodPlaylists} moodLoading={moodLoading} onOpenMood={openMood} onOpenMoodPlaylist={(item) => item.browseId && open({id: item.browseId, title: item.title})} discoverTracks={discoverTracks} discoverLoading={discoverLoading} favoriteArtists={[...mixerArtists, ...favoriteArtists]} rotationTracks={rotationTracks} recentPlaylists={recentPlaylists} ytmShelves={ytmShelves} ytmFeedLoading={ytmFeedLoading} onRetryYtmFeed={loadYtmFeed} onOpenRecentPlaylist={(item) => item?.id && open({id: item.id, title: item.title})} onCompileArtistMix={compileArtistMix}/>{/key}
     {/if}
   </svelte:component>
   {/if}
@@ -1475,21 +1839,105 @@
 {#if showCreate}<div class="modal-backdrop"><form class="modal" on:submit|preventDefault={createPlaylist}><h2>New Playlist</h2><input bind:value={newTitle} placeholder="Playlist name" required /><textarea bind:value={newDescription} placeholder="Description (optional)"></textarea><div><button type="button" on:click={() => showCreate = false}>Cancel</button><button class="primary" type="submit">Create</button></div></form></div>{/if}
 <SmartPlaylistModal bind:isOpen={showSmartModal} on:saved={handleSmartPlaylistSaved} />
 {#if showAddModal}<div class="sheet-backdrop" class:over-theatre={theatreOpen} role="presentation" on:click|self={() => showAddModal = false}><div class="picker-sheet" class:dragging={pickerDragStart !== null} style:transform={pickerDragY ? `translateY(${pickerDragY}px)` : null} role="dialog" tabindex="-1" aria-modal="true" aria-label="Add to playlist" transition:fly={{ y: 180, duration: 260 }} on:touchstart={onPickerDragStart} on:touchmove={onPickerDragMove} on:touchend={onPickerDragEnd} on:touchcancel={onPickerDragEnd}><div class="sheet-grab" aria-hidden="true"></div><header class="sheet-head"><div class="sheet-title"><h2>Add to Playlist</h2><p class="sheet-track">{clean(actionTrack?.title)} — {clean(actionTrack?.artist)}</p></div><button class="sheet-close" type="button" on:click={() => showAddModal = false} aria-label="Close playlist picker">×</button></header><div class="sheet-search"><input bind:value={pickerQuery} type="search" placeholder="Filter playlists" aria-label="Filter playlists" /><span class="sheet-checking" class:visible={pickerChecking}>Checking…</span></div><div class="sheet-list" bind:this={pickerListEl} role="listbox" aria-label="Playlists">{#each playlists.filter(p => p.owned && (!pickerQuery || clean(p.title).toLowerCase().includes(pickerQuery.toLowerCase()))) as p (p.id)}<button class="sheet-item" class:added={pickerMembership[p.id]} disabled={pickerMembership[p.id]} role="option" aria-selected={pickerMembership[p.id]} on:click={() => addTrackToPlaylist(p.id)}><span class="sheet-art">{#if p.thumbnail}<img src={p.thumbnail} referrerpolicy="no-referrer" alt="" />{:else}<span>♫</span>{/if}</span><span class="sheet-name">{clean(p.title)}</span><span class="sheet-count">{p.count ?? 0}</span><span class="sheet-badge">{#if pickerMembership[p.id]}Added{/if}</span></button>{/each}{#if !playlists.some(p => p.owned)}<p class="sheet-empty">No editable playlists found. Create one first.</p>{:else if !playlists.filter(p => p.owned).some(p => !pickerQuery || clean(p.title).toLowerCase().includes(pickerQuery.toLowerCase()))}<p class="sheet-empty">No playlists match “{pickerQuery}”.</p>{/if}</div><footer class="sheet-foot"><button type="button" on:click={() => showAddModal = false}>Done</button></footer></div></div>{/if}
-{#if settingsOpen}<SettingsModal onClose={() => settingsOpen = false} onDisconnect={reauthenticate} onToast={showToast} onDataRefresh={refreshAfterAuth} />{/if}
+{#if settingsOpen}<SettingsModal guest={!authenticated} onClose={() => settingsOpen = false} onDisconnect={reauthenticate} onSwitchAccount={switchChromeAccount} onToast={showToast} onDataRefresh={refreshAfterAuth} />{/if}
 {#if toast}<div class="toast" role="status">{toast}</div>{/if}
 {#if dragActive}<div class="drop-overlay" aria-hidden="true"><div class="drop-card"><strong>Drop to add to your library</strong><span>mp3, flac, wav, m4a</span></div></div>{/if}
-<TransportBar track={currentTrack} isPlaying={isPlaying} currentTime={currentTime} duration={duration} volume={volume} shuffle={activeQueue.shuffle} repeat={activeQueue.repeat} loading={loadingTrack} onPrevious={previous} onToggle={togglePlay} onNext={next} onShuffle={toggleShuffle} onRepeat={cycleRepeat} onSeek={seek} onVolume={setVolume} onQueue={() => queueOpen = !queueOpen} onTheatre={() => theatreOpen = true} onPartyOpen={openPartyPopover} onSleepTimer={setSleepTimer} onPip={togglePip} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} onOpenArtist={openArtistEntity} />  {#if theatreOpen}<TheatreMode track={currentTrack} isPlaying={isPlaying} currentTime={currentTime} duration={duration} volume={volume} onVolume={setVolume} shuffle={activeQueue.shuffle} repeat={activeQueue.repeat} hasVideo={hasVideo} companionVideoId={companionVideoId} history={activeQueue.history} upNext={activeQueue.upNext} recommendations={recommendations} onClose={() => theatreOpen = false} party={partyRoom} partyPopoverOpen={partyPopoverOpen} partySetupOpen={partySetupOpen} onPartyOpen={openPartyPopover} onPartyLaunch={launchParty} onPartyApprove={onPartyApprove} onPartyReject={onPartyReject} onPartyRole={onPartyRole} onPartyKick={onPartyKick} onPartySetting={onPartySetting} onPartyCopyInvite={onPartyCopyInvite} onPartyEnd={endParty} onSleepTimer={setSleepTimer} queueOpen={queueOpen} onQueue={() => queueOpen = !queueOpen} onToggle={togglePlay} onNext={next} onPrevious={previous} onSeek={seek} onShuffle={toggleShuffle} onRepeat={cycleRepeat} onPlayQueue={jumpTo} onPlayRecommendation={startMix} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onOpenArtist={openArtistEntity} onOpenAlbum={openAlbumEntity} onSaveToPlaylist={saveTrackToPlaylist} onSaveQueueAsPlaylist={saveQueueAsPlaylist} playlists={playlists} onCreatePlaylist={createPlaylistFromName} onFavorite={toggleTrackFavorite} onRemoveUpcoming={(track) => removeUpcoming(track?.videoId)} onClearQueue={clearUpcoming} onClearManualQueue={flushManualQueue} onReorder={(from, to) => reorderUpcoming(from, to)} onStartMix={startMix} />{/if}
-{#if queueOpen && !theatreOpen}<aside class="queue-drawer" class:over-theatre={theatreOpen} style:bottom={queueBarInset + 'px'} aria-label="Playback queue"><div class="queue-head"><h2>Playback Manager</h2><button class="queue-close" on:pointerdown|preventDefault={() => queueOpen = false} on:keydown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); queueOpen = false } }} aria-label="Close queue" title="Close queue"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6l12 12"></path></svg></button></div><div class="queue-tabs" role="tablist" aria-label="Playback manager views"><button class:active={queueTab === 'queue'} role="tab" aria-selected={queueTab === 'queue'} on:click={() => queueTab = 'queue'}>Up Next <span>{activeQueue.upNext.length}</span></button><button class:active={queueTab === 'recommendations'} role="tab" aria-selected={queueTab === 'recommendations'} on:click={() => queueTab = 'recommendations'}>Recommended <span>{recommendations.length}</span></button></div>{#if queueTab === 'queue'}<div class="queue-section"><h3>History <span>{activeQueue.history.length}</span></h3>{#if activeQueue.history.length}<div class="history-row"><span class="queue-art">{#if activeQueue.history.at(-1).thumbnail}<img src={activeQueue.history.at(-1).thumbnail} referrerpolicy="no-referrer" alt="" />{:else}<span>♫</span>{/if}</span><span class="queue-title">{clean(activeQueue.history.at(-1).title)}<small>{clean(activeQueue.history.at(-1).artist)}</small></span></div>{:else}<p class="empty">Nothing played yet</p>{/if}</div><div class="queue-section upcoming"><div class="upcoming-head"><h3>Up Next <span>{activeQueue.upNext.length}</span></h3><button on:click={clearUpcoming} disabled={!activeQueue.upNext.length}>Clear</button></div>{#each activeQueue.upNext as item, index (item.videoId)}<div class="queue-row" class:dragging={draggedIndex === index} role="listitem" draggable="true" on:dragstart={() => dragStart(index)} on:dragend={() => draggedIndex = -1} on:dragover|preventDefault on:drop={() => dropAt(index)}><span class="grip">⋮⋮</span><button class="queue-item" on:click={() => jumpTo(item, index)}><span class="queue-art">{#if item.thumbnail}<img src={item.thumbnail} referrerpolicy="no-referrer" alt="" />{:else}<span>♫</span>{/if}</span><span class="queue-title">{clean(item.title)}<small>{clean(item.artist)}</small></span></button><button class="remove" on:click={() => removeUpcoming(item.videoId)} aria-label="Remove {clean(item.title)}">×</button><TrackContextMenu track={item} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} /></div>{/each}{#if !activeQueue.upNext.length}<p class="empty">Queue is empty</p>{/if}</div>{:else}<div class="queue-recommendations">{#if recommendations.length}{#each recommendations as rec, index (rec.videoId || index)}<div class="queue-recommendation-row mixable-track"><button class="queue-item" on:click={() => playQueue([rec])}><span class="queue-art">{#if rec.thumbnail}<img src={rec.thumbnail} referrerpolicy="no-referrer" alt="" />{:else}<span>♫</span>{/if}</span><span class="queue-title">{clean(rec.title)}<small>{clean(rec.artist)}</small></span></button><button class="queue-add" on:click={() => appendTrack(rec)} aria-label="Add {clean(rec.title)} to queue">＋</button><StartMixButton track={rec} onStartMix={startMix} /></div>{/each}{:else}<div class="queue-empty-state"><strong>No recommendations loaded</strong><span>Play a track to discover similar songs.</span></div>{/if}</div>{/if}</aside>{/if}
+<TransportBar track={currentTrack} isPlaying={isPlaying} currentTime={currentTime} duration={duration} volume={volume} shuffle={activeQueue.shuffle} repeat={activeQueue.repeat} loading={loadingTrack} onPrevious={previous} onToggle={togglePlay} onNext={next} onShuffle={toggleShuffle} onRepeat={cycleRepeat} onSeek={seek} onVolume={setVolume} onQueue={() => queueOpen = !queueOpen} onTheatre={() => theatreOpen = true} onPartyOpen={openPartyPopover} onSleepTimer={setSleepTimer} onPip={togglePip} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} onOpenArtist={openArtistEntity} />  {#if theatreOpen && TheatreMode}<TheatreMode track={currentTrack} isPlaying={isPlaying} currentTime={currentTime} duration={duration} volume={volume} onVolume={setVolume} shuffle={activeQueue.shuffle} repeat={activeQueue.repeat} hasVideo={hasVideo} companionVideoId={companionVideoId} history={activeQueue.history} upNext={activeQueue.upNext} recommendations={recommendations} onClose={() => theatreOpen = false} party={partyRoom} partyPopoverOpen={partyPopoverOpen} partySetupOpen={partySetupOpen} onPartyOpen={openPartyPopover} onPartyLaunch={launchParty} onPartyApprove={onPartyApprove} onPartyReject={onPartyReject} onPartyRole={onPartyRole} onPartyKick={onPartyKick} onPartySetting={onPartySetting} onPartyCopyInvite={onPartyCopyInvite} onPartyEnd={endParty} onSleepTimer={setSleepTimer} queueOpen={queueOpen} onQueue={() => queueOpen = !queueOpen} onToggle={togglePlay} onNext={next} onPrevious={previous} onSeek={seek} onShuffle={toggleShuffle} onRepeat={cycleRepeat} onPlayQueue={jumpTo} onPlayRecommendation={startMix} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onOpenArtist={openArtistEntity} onOpenAlbum={openAlbumEntity} onSaveToPlaylist={saveTrackToPlaylist} onSaveQueueAsPlaylist={saveQueueAsPlaylist} playlists={playlists} onCreatePlaylist={createPlaylistFromName} onFavorite={toggleTrackFavorite} onRemoveUpcoming={(track) => removeUpcoming(track?.videoId)} onClearQueue={clearUpcoming} onClearManualQueue={flushManualQueue} onReorder={(from, to) => reorderUpcoming(from, to)} onStartMix={startMix} />{/if}
+{#if queueOpen && !theatreOpen}<aside class="queue-drawer" class:over-theatre={theatreOpen} style:bottom={queueBarInset + 'px'} aria-label="Playback queue"><div class="queue-head"><h2>Playback Manager</h2><button class="queue-close" on:pointerdown|preventDefault={() => queueOpen = false} on:keydown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); queueOpen = false } }} aria-label="Close queue" title="Close queue"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6l12 12"></path></svg></button></div><div class="queue-tabs" role="tablist" aria-label="Playback manager views"><button class:active={queueTab === 'queue'} role="tab" aria-selected={queueTab === 'queue'} on:click={() => queueTab = 'queue'}>Up Next <span>{activeQueue.upNext.length}</span></button><button class:active={queueTab === 'recommendations'} role="tab" aria-selected={queueTab === 'recommendations'} on:click={() => queueTab = 'recommendations'}>Recommended <span>{recommendations.length}</span></button></div>{#if queueTab === 'queue'}<div class="queue-section"><h3>History <span>{activeQueue.history.length}</span></h3>{#if activeQueue.history.length}<div class="history-row"><span class="queue-art">{#if activeQueue.history.at(-1).thumbnail}<img src={activeQueue.history.at(-1).thumbnail} referrerpolicy="no-referrer" alt="" />{:else}<span>♫</span>{/if}</span><span class="queue-title">{clean(activeQueue.history.at(-1).title)}<small>{clean(activeQueue.history.at(-1).artist)}</small></span></div>{:else}<p class="empty">Nothing played yet</p>{/if}</div><div class="queue-section upcoming"><div class="upcoming-head"><h3>Up Next <span>{activeQueue.upNext.length}</span></h3><button on:click={clearUpcoming} disabled={!activeQueue.upNext.length}>Clear</button></div>{#each activeQueue.upNext as item, index (item.videoId)}<div class="queue-row" class:dragging={draggedIndex === index} role="listitem" draggable="true" on:dragstart={() => dragStart(index)} on:dragend={() => draggedIndex = -1} on:dragover|preventDefault on:drop={() => dropAt(index)}><span class="grip">⋮⋮</span><button class="queue-item" on:click={() => jumpTo(item, index)}><span class="queue-art">{#if item.thumbnail}<img src={item.thumbnail} referrerpolicy="no-referrer" alt="" />{:else}<span>♫</span>{/if}</span><span class="queue-title">{clean(item.title)}<small>{clean(item.artist)}</small></span></button><button class="remove" on:click={() => removeUpcoming(item.videoId)} aria-label="Remove {clean(item.title)} from queue" title="Remove from queue">×</button><TrackContextMenu track={item} onPlayNext={playNextTrack} onAddToQueue={appendTrack} onAddToPlaylist={openAddModal} onStartMix={startMix} onRemoveFromQueue={() => removeUpcoming(item.videoId)} /></div>{/each}{#if !activeQueue.upNext.length}<p class="empty">Queue is empty</p>{/if}</div>{:else}<div class="queue-recommendations">{#if recommendations.length}{#each recommendations as rec, index (rec.videoId || index)}<div class="queue-recommendation-row mixable-track"><button class="queue-item" on:click={() => playQueue([rec])}><span class="queue-art">{#if rec.thumbnail}<img src={rec.thumbnail} referrerpolicy="no-referrer" alt="" />{:else}<span>♫</span>{/if}</span><span class="queue-title">{clean(rec.title)}<small>{clean(rec.artist)}</small></span></button><button class="queue-add" on:click={() => appendTrack(rec)} aria-label="Add {clean(rec.title)} to queue">＋</button><StartMixButton track={rec} onStartMix={startMix} /></div>{/each}{:else}<div class="queue-empty-state"><strong>No recommendations loaded</strong><span>Play a track to discover similar songs.</span></div>{/if}</div>{/if}</aside>{/if}
 
 <style>
-  .app-root { height: 100vh; min-height: 0; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; padding: 0; color: #f2ece4; --font-display: 'Anton', Impact, sans-serif; --font-ui: 'Manrope', ui-sans-serif, sans-serif; background: #09090b; font-family: var(--font-ui); } .app-root.with-player { padding-bottom: 0; } .home-shell { isolation: isolate; } .view-transition { display: contents; } h1 { margin: 0; font-family: var(--font-display); font-size: clamp(2rem, 4vw, 3rem); }.home-head { display: flex; align-items: end; justify-content: space-between; margin-bottom: 28px; } .home-head h1 { background: linear-gradient(115deg, #fff 15%, color-mix(in srgb, var(--accent, #c4b5fd) 75%, #fff) 60%, color-mix(in srgb, var(--accent, #c4b5fd) 60%, #fff)); -webkit-background-clip: text; background-clip: text; color: transparent; letter-spacing: -.03em; } .ambient-blob { position: fixed; top: -28vh; left: 50%; transform: translateX(-50%); width: 150vmax; height: 90vh; border-radius: 50%; background: radial-gradient(circle at 50% 50%, var(--ambient, #7c5fc7), transparent 62%); opacity: .22; filter: blur(110px); z-index: 0; pointer-events: none; transition: background 1.5s ease; } .loading, .setup { position: relative; z-index: 1; } .view-transition > * { position: relative; z-index: 1; } .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 6px; } .chip { padding: 7px 16px; border: 1px solid rgba(255,255,255,.12); border-radius: 999px; color: #b8b8c0; background: rgba(255,255,255,.05); cursor: pointer; font-size: .78rem; font-weight: 600; transition: all .18s ease; backdrop-filter: blur(12px); } .chip:hover { color: #fff; border-color: rgba(255,255,255,.24); background: rgba(255,255,255,.1); } .chip.active { color: #111; background: var(--accent, #c4b5fd); border-color: transparent; box-shadow: 0 2px 14px color-mix(in srgb, var(--accent, #c4b5fd) 45%, transparent); }  .status.expired { border: 1px solid #fbbf2433; border-radius: 999px; padding: 6px 12px; color: #fbbf24; background: #fbbf240f; cursor: pointer; font-size: .78rem; font-weight: 600; transition: background .15s ease; } .status.expired:hover { background: #fbbf241f; } .empty-shelf.library-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 26px 4px; } .library-empty strong { color: #f4f4f5; font-size: .95rem; } .library-empty span { color: #a1a1aa; font-size: .82rem; } .chip-row { display: flex; gap: 8px; margin-top: 6px; }  .rotation,.quick { margin: 28px 0 34px; }  .rotation { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:18px; padding:24px; border:1px solid rgba(255,255,255,.08); border-radius:18px; background:linear-gradient(135deg, rgba(255,255,255,.07) 0%, rgba(255,255,255,.02) 100%); backdrop-filter: blur(20px); }.rotation h2,.quick h2,.section-head h2 { margin:0; font-family: var(--font-display); font-size:1.45rem; letter-spacing:-.01em; }.rotation-copy,.section-head>span { color:#a1a1aa; font-size:.83rem; }.recap { display:flex; align-items:center; gap:12px; min-width:280px; padding:10px; border:1px solid rgba(255,255,255,.07); border-radius:12px; color:#eee; background:#ffffff0b; text-align:left; cursor:pointer; }.recap-art,.quick-art { position:relative; display:grid; place-items:center; overflow:hidden; background:linear-gradient(135deg,#252331,#4d3640); }.recap-art { width:58px; height:58px; border-radius:8px; }  .recap-art img,.quick-art img { width:100%; height:100%; object-fit:cover; }.recap div:nth-child(2) { display:flex; flex-direction:column; flex:1; }.recap span,.quick-card>span { color:#a1a1aa; font-size:.78rem; margin-top:3px; }.quick { overflow:hidden; } .quick-card-wrap { position:relative; flex:0 0 150px; min-width:0; } .quick-card-wrap .quick-card { width:100%; } .pl-art::after, .quick-art::after, .card-art::after, .recap-art::after { content: ''; position: absolute; inset: 0; z-index: 0; background: linear-gradient(to top, rgba(0,0,0,.4), transparent 42%); pointer-events: none; }.section-head { display:flex; justify-content:space-between; align-items:end; margin-bottom:14px; }.carousel-controls { display:flex; align-items:center; gap:10px; }.carousel-controls button { display:grid; place-items:center; width:28px; height:28px; border:1px solid #ffffff1c; border-radius:50%; color:#ddd; background:#ffffff0a; cursor:pointer; opacity:.55; transition:.2s; }.quick:hover .carousel-controls button { opacity:1; }.quick-row { display:flex; gap:14px; overflow-x:auto; padding:3px 4px 14px; scrollbar-width:none; -ms-overflow-style:none; } .quick-card-wrap .mix-trigger { top:8px; right:8px; }.quick-row::-webkit-scrollbar { display:none; }  .quick-card { flex:0 0 150px; border:0; padding:0; color:#eee; background:none; text-align:left; cursor:pointer; transition: transform .2s ease; }.quick-card:hover { transform: translateY(-4px) scale(1.02); }.quick-art { aspect-ratio:1; margin-bottom:10px; border-radius:12px; border:1px solid rgba(255,255,255,.06); box-shadow: 0 4px 14px rgba(0,0,0,.3); transition: transform .2s ease, box-shadow .2s ease; }.quick-card:hover .quick-art { transform: scale(1.02); box-shadow: 0 12px 30px rgba(0,0,0,.6); }.quick-art i { position:absolute; right:8px; bottom:8px; z-index:1; display:grid; place-items:center; width:32px; height:32px; border-radius:50%; color:#111; background:#fff; font-style:normal; opacity:0; transition:.2s; }.quick-card:hover .quick-art i { opacity:1; }.quick-card strong,.quick-card>span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.quick-card strong { font-size:.88rem; }.error { color: #fca5a5; }  .empty-shelf { color:#71717a; font-size:.85rem; padding:20px 4px; } .session-banner { display:flex; align-items:center; gap:12px; margin:0 0 18px; padding:11px 14px; border:1px solid #fbbf2433; border-radius:12px; color:#fde68a; background:#fbbf240f; font-size:.84rem; } .session-banner.offline { border-color:#38bdf833; color:#bae6fd; background:#38bdf80f; } .session-banner.offline .banner-close { color:#7dd3fc; } .banner-link { border:0; border-radius:8px; padding:6px 12px; color:#fff; background:#fbbf2433; cursor:pointer; font-size:.78rem; font-weight:600; } .banner-link:hover { background:#fbbf2450; } .banner-close { margin-left:auto; border:0; background:none; color:#fbbf24; cursor:pointer; font-size:1.1rem; } .setup-tabs { display:flex; gap:8px; margin:20px 0 18px; } .setup-tabs button { flex:1; padding:10px 8px; border:1px solid #ffffff1c; border-radius:10px; color:#a1a1aa; background:#ffffff08; cursor:pointer; font-size:.85rem; font-weight:600; transition:.18s; } .setup-tabs button.active { color:#fff; background:#ffffff18; border-color:#ffffff38; } .oauth-flow .oauth-steps { margin:0 0 14px; padding-left:20px; color:#a1a1aa; font-size:.88rem; line-height:1.6; } .oauth-flow .oauth-steps a { color:#c4b5fd; } .oauth-flow .oauth-steps .user-code { color:#fff; font-size:1.15rem; letter-spacing:.12em; } .oauth-fields { display:flex; flex-direction:column; gap:10px; margin-bottom:14px; } .oauth-fields input { padding:12px 14px; border:1px solid #ffffff24; border-radius:12px; color:#eee; background:#0005; font-size:.9rem; }.pl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 28px; }  .pl { position: relative; overflow: hidden; text-align: left; color: #eee; background: rgba(255,255,255,.045); border: 1px solid rgba(255,255,255,.09);border-radius: 22px; padding: 18px; cursor:pointer; transition: .25s ease; backdrop-filter: blur(20px); }.pl.hero { grid-column: span 2; display: grid; grid-template-columns: 128px 1fr; align-items: center; gap: 18px; padding: 22px; background: linear-gradient(135deg, color-mix(in srgb, var(--accent, #c4b5fd) 13%, rgba(255,255,255,.05)), rgba(255,255,255,.02)); }.pl.hero .pl-art { width: 128px; margin: 0; border-radius: 14px; }.pl.hero .pl-title { font-family: var(--font-display); font-size: 1.35rem; }.pl.hero .pl-count { margin-top: 6px; }.pl.ghost { background: none; border: 1px dashed rgba(255,255,255,.12); backdrop-filter: none; padding: 14px; display: flex; align-items: center; gap: 14px; border-radius: 14px; }.pl.ghost:hover { transform: none; box-shadow: none; border-color: rgba(255,255,255,.22); background: rgba(255,255,255,.03); }.pl.ghost .pl-art { width: 48px; flex: 0 0 auto; margin: 0; font-size: 1.3rem; border-radius: 10px; }.pl.ghost .pl-title { font-size: .92rem; }.pl.ghost .pl-count { margin-top: 2px; font-size: .74rem; }.pl.ghost .float-play { display: none; }.pl:hover { border-color: rgba(255,255,255,.18); transform: translateY(-4px) scale(1.02); box-shadow: 0 12px 30px rgba(0,0,0,.6); }.pl-art { position: relative; display: grid; place-items: center; aspect-ratio: 1; overflow: hidden; border-radius: 12px; margin-bottom: 14px; background: linear-gradient(135deg, #252331, #4d3640); color: #fff; font-size: 4rem; }.pl-art img, .mini-art img { width: 100%; height: 100%; object-fit: cover; }  .float-play { position: absolute; right: 12px; bottom: 12px; z-index: 1; display: grid; place-items: center; width: 42px; height: 42px; border-radius: 50%; color: #111; background: #fff; font-size: .9rem; opacity: 0; transition: .2s ease; }.pl-title { font-weight: 600; }.setup { width: min(560px,100%); margin: 7vh auto 0; padding: 38px; border: 1px solid #ffffff1f; border-radius: 24px; background: #ffffff0b; backdrop-filter: blur(20px); }.setup-mark { display: grid; place-items: center; width: 58px; height: 58px; border-radius: 16px; background: linear-gradient(135deg,#7c5fc7,#d18564); font-size: 2rem; }.intro { color: #a1a1aa; line-height: 1.55; }textarea { display: block; width: 100%; min-height: 150px; box-sizing: border-box; margin: 24px 0 12px; padding: 14px; border: 1px solid #ffffff24; border-radius: 12px; color: #eee; background: #0005; font: .8rem ui-monospace,monospace; }.connect { border: 0; border-radius: 22px; padding: 12px 20px; cursor: pointer; font-weight: 700; }.connect:disabled { opacity: .45; }  .loading { display:grid; place-items:center; min-height:70vh; color:#a1a1aa; }.spinner { width:24px;height:24px;border:2px solid #444;border-top-color:#fff;border-radius:50%;animation:spin .8s linear infinite }@keyframes spin {to{transform:rotate(360deg)}}
-  .drop-overlay { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; background: #0d0b0a99; backdrop-filter: blur(6px); pointer-events: none; }
-  .drop-card { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 36px 52px; border: 2px dashed #f2ece466; border-radius: 26px; color: #f2ece4; background: #17110fe6; }
-  .drop-card strong { font-family: 'Anton', Impact, sans-serif; font-size: 1.45rem; font-weight: 400; letter-spacing: .01em; }
-  .drop-card span { color: #a99b8f; font-size: .78rem; }
-  .search-wrap { position:relative; display:flex; align-items:center; }.global-search { width:min(420px,55vw); padding:12px 58px 12px 16px; border:1px solid #ffffff1c; border-radius:12px; color:#fff; background:#ffffff0b; outline:none; }.global-search:focus { border-color:var(--accent,#c4b5fd); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent,#c4b5fd) 13%, transparent); }.search-wrap kbd { position:absolute; right:12px; color:#888; font-size:.7rem; }.search-results { margin:30px 0; }.search-shelf { margin:26px 0; }.search-shelf h3 { margin:0 0 12px; color:#a1a1aa; font-size:.75rem; text-transform:uppercase; letter-spacing:.14em; }.song-list { border:1px solid #ffffff10; border-radius:14px; overflow:hidden; background:#ffffff06; }.song-row { display:flex; align-items:center; gap:6px; padding-right:8px; }.song-row:hover { background:#ffffff0d; }.song-main { display:flex; align-items:center; gap:12px; flex:1; min-width:0; border:0; padding:9px 12px; color:#eee; background:none; text-align:left; cursor:pointer; }.song-art { width:44px; height:44px; flex:0 0 auto; display:grid; place-items:center; overflow:hidden; border-radius:8px; background:linear-gradient(135deg,#252331,#4d3640); font-size:1.2rem; }.song-art img { width:100%; height:100%; object-fit:cover; }.song-meta { min-width:0; flex:1; display:flex; flex-direction:column; }.song-meta strong,.song-meta small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.song-meta strong { font-size:.9rem; }.song-meta small { color:#a1a1aa; font-size:.78rem; margin-top:3px; }.song-dur { color:#71717a; font-size:.8rem; font-variant-numeric:tabular-nums; }.song-play { color:#a1a1aa; font-size:.8rem; margin:0 6px; }.song-row:hover .song-play { color:var(--accent,#c4b5fd); } .song-main { transition: transform .18s ease; } .song-row:hover .song-main { transform: translateX(3px); }.card-row { display:flex; gap:16px; overflow-x:auto; padding:3px 4px 12px; scrollbar-width:none; -ms-overflow-style:none; }.card-row::-webkit-scrollbar { display:none; }.browse-card { flex:0 0 150px; border:0; padding:0; color:#eee; background:none; text-align:left; cursor:pointer; transition: transform .2s ease; }.browse-card:hover { transform: translateY(-3px); }.card-art { aspect-ratio:1; display:grid; place-items:center; overflow:hidden; border-radius:14px; background:linear-gradient(135deg,#252331,#4d3640); font-size:2.5rem; margin-bottom:9px; transition:.2s; }.browse-card:hover .card-art { transform:scale(1.03); box-shadow:0 12px 30px #0009; }.card-art img { width:100%; height:100%; object-fit:cover; }.browse-card strong,.browse-card>span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.browse-card strong { font-size:.86rem; }.browse-card>span { color:#a1a1aa; font-size:.76rem; margin-top:3px; }  .new-playlist { border:1px solid #ffffff1c; border-radius:8px; padding:6px 8px; color:#ddd; background:#ffffff0b; cursor:pointer; margin-left:12px; }.smart-playlist-launcher { border:1px solid #9b87ff55; border-radius:8px; padding:6px 9px; color:#c4b5fd; background:#9b87ff12; cursor:pointer; margin-left:8px; font-size:.78rem; font-weight:600; }.smart-playlist-launcher:hover { background:#9b87ff22; }.smart-collections { margin:28px 0 34px; padding:20px; border:1px solid #9b87ff24; border-radius:16px; background:linear-gradient(135deg,#9b87ff0d,#ffffff03); }.smart-refresh { border:0; border-radius:8px; padding:6px 9px; color:#aaa; background:#ffffff0a; cursor:pointer; font-size:.72rem; }.smart-refresh:hover { color:#fff; background:#ffffff14; }.smart-refresh:disabled { cursor:wait; opacity:.5; }.smart-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:8px; }.smart-collection { display:flex; align-items:center; gap:10px; min-width:0; padding:11px; border:1px solid #ffffff0c; border-radius:11px; color:#eee; background:#ffffff06; text-align:left; cursor:pointer; }.smart-collection:hover { border-color:#9b87ff55; background:#ffffff0d; }.smart-icon { display:grid; place-items:center; width:30px; height:30px; flex:0 0 auto; border-radius:8px; color:#c4b5fd; background:#9b87ff1a; }.smart-copy { min-width:0; flex:1; }.smart-copy strong,.smart-copy small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.smart-copy strong { font-size:.82rem; }.smart-copy small { margin-top:3px; color:#858593; font-size:.68rem; }.smart-live { color:#b9aaff; font-size:.68rem; white-space:nowrap; }.search-status { color:#a1a1aa; }.sheet-backdrop { position:fixed; inset:0; z-index:90; display:flex; align-items:flex-end; justify-content:center; background:#000a; }.picker-sheet { display:flex; flex-direction:column; width:min(560px,100%); max-height:85vh; padding:14px 20px calc(18px + env(safe-area-inset-bottom)); border:1px solid #ffffff1c; border-bottom:0; border-radius:22px 22px 0 0; background:#1b1b22; box-shadow:0 -18px 60px #000a; transform:translateZ(0); transition:transform .25s cubic-bezier(.2,.8,.2,1); }.picker-sheet.dragging { transition:none; }.sheet-grab { width:42px; height:4px; flex:0 0 auto; margin:0 auto 12px; border-radius:999px; background:#ffffff2b; }.sheet-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }.sheet-head h2 { margin:0; font-size:1.05rem; }.sheet-track { margin:4px 0 0; color:#a1a1aa; font-size:.82rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.sheet-close { flex:0 0 auto; width:30px; height:30px; border:0; border-radius:50%; color:#aaa; background:#ffffff0b; cursor:pointer; font-size:1.2rem; line-height:1; }.sheet-close:hover { color:#fff; background:#ffffff18; }.sheet-search { position:relative; display:flex; align-items:center; margin:14px 0 10px; }.sheet-search input { box-sizing:border-box; width:100%; padding:11px 88px 11px 13px; border:1px solid #ffffff1c; border-radius:11px; background:#0004; color:#fff; outline:none; font:inherit; }.sheet-search input:focus { border-color:var(--accent,#c4b5fd); }.sheet-checking { display:none; position:absolute; right:13px; color:#71717a; font-size:.72rem; pointer-events:none; }.sheet-checking.visible { display:block; }.sheet-list { display:flex; flex:1; min-height:0; flex-direction:column; gap:6px; overflow-y:auto; overscroll-behavior:contain; padding:2px 4px 2px 0; scrollbar-width:thin; scrollbar-color:#ffffff2b transparent; }.sheet-list::-webkit-scrollbar { width:6px; }.sheet-list::-webkit-scrollbar-track { background:transparent; }.sheet-list::-webkit-scrollbar-thumb { border-radius:999px; background:#ffffff2b; }.sheet-list::-webkit-scrollbar-thumb:hover { background:#ffffff4a; }.sheet-item { display:flex; align-items:center; gap:11px; width:100%; border:0; border-radius:12px; padding:10px 12px; color:#eee; background:#ffffff08; text-align:left; cursor:pointer; }.sheet-item:not(:disabled):hover { background:#ffffff14; }.sheet-item:disabled { cursor:default; opacity:.8; }.sheet-art { width:40px; height:40px; flex:0 0 auto; display:grid; place-items:center; overflow:hidden; border-radius:8px; background:linear-gradient(135deg,#252331,#4d3640); font-size:1rem; }.sheet-art img { width:100%; height:100%; object-fit:cover; }.sheet-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.88rem; }.sheet-count { color:#71717a; font-size:.75rem; }.sheet-badge { flex:0 0 auto; padding:3px 9px; border:1px solid #2d5e3a; border-radius:999px; color:#8fd6a2; background:#1d3323; font-size:.68rem; font-weight:600; }.sheet-empty { color:#71717a; font-size:.85rem; padding:20px 4px; text-align:center; }.sheet-foot { display:flex; justify-content:flex-end; margin-top:14px; padding-top:12px; border-top:1px solid #ffffff0c; }.sheet-foot button { padding:9px 15px; border:0; border-radius:8px; color:#eee; background:#ffffff12; cursor:pointer; }.modal-backdrop { position:fixed;inset:0;z-index:90;display:grid;place-items:center;background:#0009; }.modal { width:min(420px,calc(100vw - 32px)); padding:26px; border:1px solid #ffffff1c; border-radius:18px; background:#1b1b22; box-shadow:0 25px 70px #0009; }.modal h2 { margin-top:0; }.modal input,.modal textarea { box-sizing:border-box;width:100%;margin:8px 0;padding:11px;border:1px solid #ffffff1c;border-radius:9px;background:#0004;color:#fff; }.modal textarea { min-height:90px; }.modal>div { display:flex;justify-content:flex-end;gap:8px;margin-top:12px; }.modal button { padding:9px 15px;border:0;border-radius:8px;cursor:pointer; }.modal .primary { background:#fff;color:#111; }
-  .player { position: fixed; z-index: 30; left: 18px; right: 18px; bottom: 18px; display: flex; align-items: center; gap: 22px; min-height: 68px; padding: 12px 18px; border: 1px solid color-mix(in srgb, var(--accent, #c4b5fd) 24%, transparent); border-radius: 16px; background: linear-gradient(120deg, color-mix(in srgb, var(--accent, #c4b5fd) 9%, #17171c) 0%, #17171cd9 65%); box-shadow: 0 15px 45px #0009, 0 0 42px color-mix(in srgb, var(--accent, #c4b5fd) 16%, transparent); backdrop-filter: blur(20px); }.now { display:flex; align-items:center; gap:10px; width: 25%; min-width: 170px; }.mini-art { width:46px;height:46px;display:grid;place-items:center;flex:0 0 auto;overflow:hidden;border-radius:7px;background:linear-gradient(135deg,#252331,#4d3640); }.now-meta { min-width:0;display:flex;flex-direction:column; }.now-meta strong,.now-meta span { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }.now-meta span { color:#a1a1aa;font-size:.8rem;margin-top:3px; }  .controls { display:flex;align-items:center;gap:14px; }.controls .secondary { width:24px;font-size:.8rem;opacity:.55; }.controls .secondary:hover { opacity:1; }.controls .secondary.enabled { opacity:1; }.controls button { border:0;background:none;color:#aaa;cursor:pointer;font-size:1rem; transition: color .15s ease; }.controls button:hover { color:#f4f4f5; }.controls button.enabled { color:var(--accent,#c4b5fd); }.controls .pause { width:38px;height:38px;border-radius:50%;color:#111;background:#f4f4f5; box-shadow:0 0 18px color-mix(in srgb, var(--accent,#c4b5fd) 45%, transparent); will-change: transform; }.progress { display:flex;align-items:center;gap:10px;flex:1;color:#a1a1aa;font-size:.72rem; }.progress input { flex:1; accent-color:var(--accent,#c4b5fd); }.volume { display:flex;align-items:center;gap:5px;color:#aaa; }.volume input { width:75px;accent-color:var(--accent,#c4b5fd); }  .loading-label { color:var(--accent,#c4b5fd);font-size:.72rem; }.queue-toggle,.expand-toggle,.pip-toggle { border:0; border-radius:8px; padding:7px 8px; color:#bbb; background:none; cursor:pointer; font-size:.88rem; transition: background .15s ease, color .15s ease; }.queue-toggle:hover,.expand-toggle:hover,.pip-toggle:hover { background:#ffffff14; color:#fff; }.queue-toggle .label,.expand-toggle .label,.pip-toggle .label { margin-left:5px; font-size:.74rem; }
-  .settings-toggle { border:1px solid #ffffff1c; border-radius:8px; padding:7px 10px; color:#ddd; background:#ffffff0a; cursor:pointer; margin-left:10px; font-size:1rem; transition: background .15s ease, color .15s ease; }.settings-toggle:hover { background:#ffffff18; color:#fff; }
+  .app-root { height: 100vh; min-height: 0; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; padding: 0; color: #ffffff; --font-display: var(--font); --font-ui: var(--font); background: #050506; font-family: var(--font-ui); } .app-root.with-player { padding-bottom: 0; } .home-shell { isolation: isolate; } h1 { margin: 0; font-family: var(--font-display); font-size: clamp(2rem, 4vw, 3rem); } .loading, .setup { position: relative; z-index: 1; } .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 6px; } .chip.active { color: #111; background: var(--accent, #b8ff2c); border-color: transparent; box-shadow: 0 2px 14px color-mix(in srgb, var(--accent, #b8ff2c) 45%, transparent); }  .rotation,.quick { margin: 28px 0 34px; }  .rotation { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:18px; padding:24px; border:1px solid rgba(255,255,255,.08); border-radius:18px; background:linear-gradient(135deg, rgba(255,255,255,.07) 0%, rgba(255,255,255,.02) 100%); backdrop-filter: blur(20px); }.rotation h2,.quick h2,.section-head h2 { margin:0; font-family: var(--font-display); font-size:1.45rem; letter-spacing:-.01em; }.section-head>span { color:#8e8e93; font-size:.83rem; }.recap { display:flex; align-items:center; gap:12px; min-width:280px; padding:10px; border:1px solid rgba(255,255,255,.07); border-radius:12px; color:#eee; background:#ffffff0b; text-align:left; cursor:pointer; }.recap div:nth-child(2) { display:flex; flex-direction:column; flex:1; }.recap span,.quick-card>span { color:#8e8e93; font-size:.78rem; margin-top:3px; }.quick { overflow:hidden; } .quick-card-wrap .quick-card { width:100%; } .pl-art::after, .card-art::after{ content: ''; position: absolute; inset: 0; z-index: 0; background: linear-gradient(to top, rgba(0,0,0,.4), transparent 42%); pointer-events: none; }.section-head { display:flex; justify-content:space-between; align-items:end; margin-bottom:14px; }.quick:hover .carousel-controls button { opacity:1; } .quick-card-wrap .mix-trigger { top:8px; right:8px; }  .quick-card { flex:0 0 150px; border:0; padding:0; color:#eee; background:none; text-align:left; cursor:pointer; transition: transform .2s ease; }.quick-card:hover { transform: translateY(-4px) scale(1.02); }.quick-card:hover .quick-art { transform: scale(1.02); box-shadow: 0 12px 30px rgba(0,0,0,.6); }.quick-card:hover .quick-art i { opacity:1; }.quick-card strong,.quick-card>span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.quick-card strong { font-size:.88rem; }.error { color: #fca5a5; } .session-banner.offline { border-color:#38bdf833; color:#bae6fd; background:#38bdf80f; } .session-banner.offline .banner-close { color:#7dd3fc; }.pl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 28px; }  .pl { position: relative; overflow: hidden; text-align: left; color: #eee; background: rgba(255,255,255,.045); border: 1px solid rgba(255,255,255,.09);border-radius: 22px; padding: 18px; cursor:pointer; transition: .25s ease; backdrop-filter: blur(20px); }.pl.hero { grid-column: span 2; display: grid; grid-template-columns: 128px 1fr; align-items: center; gap: 18px; padding: 22px; background: linear-gradient(135deg, color-mix(in srgb, var(--accent, #b8ff2c) 13%, rgba(255,255,255,.05)), rgba(255,255,255,.02)); }.pl.hero .pl-art { width: 128px; margin: 0; border-radius: 14px; }.pl.hero .pl-title { font-family: var(--font-display); font-size: 1.35rem; }.pl.hero .pl-count { margin-top: 6px; }.pl.ghost { background: none; border: 1px dashed rgba(255,255,255,.12); backdrop-filter: none; padding: 14px; display: flex; align-items: center; gap: 14px; border-radius: 14px; }.pl.ghost:hover { transform: none; box-shadow: none; border-color: rgba(255,255,255,.22); background: rgba(255,255,255,.03); }.pl.ghost .pl-art { width: 48px; flex: 0 0 auto; margin: 0; font-size: 1.3rem; border-radius: 10px; }.pl.ghost .pl-title { font-size: .92rem; }.pl.ghost .pl-count { margin-top: 2px; font-size: .74rem; }.pl.ghost .float-play { display: none; }.pl:hover { border-color: rgba(255,255,255,.18); transform: translateY(-4px) scale(1.02); box-shadow: 0 12px 30px rgba(0,0,0,.6); }.pl-art { position: relative; display: grid; place-items: center; aspect-ratio: 1; overflow: hidden; border-radius: 12px; margin-bottom: 14px; background: linear-gradient(135deg, #1b1b20, #121215); color: #fff; font-size: 4rem; }.pl-art img{ width: 100%; height: 100%; object-fit: cover; }.pl-title { font-weight: 600; }.setup { width: min(560px,100%); margin: 7vh auto 0; padding: 38px; border: 1px solid #ffffff1f; border-radius: 24px; background: #ffffff0b; backdrop-filter: blur(20px); }textarea { display: block; width: 100%; min-height: 150px; box-sizing: border-box; margin: 24px 0 12px; padding: 14px; border: 1px solid #ffffff24; border-radius: 12px; color: #eee; background: #0005; font: .8rem ui-monospace,monospace; }  .loading { display:grid; place-items:center; min-height:70vh; color:#8e8e93; }.spinner { width:24px;height:24px;border:2px solid #444;border-top-color:#fff;border-radius:50%;animation:spin .8s linear infinite }@keyframes spin {to{transform:rotate(360deg)}}
+  .drop-overlay { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; background: #05050699; backdrop-filter: blur(6px); pointer-events: none; }
+  .drop-card { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 36px 52px; border: 2px dashed #ffffff66; border-radius: 26px; color: #ffffff; background: #17110fe6; }
+  .drop-card strong { font-family: var(--font); font-size: 1.45rem; font-weight: 400; letter-spacing: .01em; }
+  .drop-card span { color: #8e8e93; font-size: .78rem; }.global-search { width:min(420px,55vw); padding:12px 58px 12px 16px; border:1px solid #ffffff1c; border-radius:12px; color:#fff; background:#ffffff0b; outline:none; }.global-search:focus { border-color:var(--accent,#b8ff2c); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent,#b8ff2c) 13%, transparent); }.song-list { border:1px solid #ffffff10; border-radius:14px; overflow:hidden; background:#ffffff06; }.song-row { display:flex; align-items:center; gap:6px; padding-right:8px; }.song-row:hover { background:#ffffff0d; }.song-main { display:flex; align-items:center; gap:12px; flex:1; min-width:0; border:0; padding:9px 12px; color:#eee; background:none; text-align:left; cursor:pointer; }.song-art { width:44px; height:44px; flex:0 0 auto; display:grid; place-items:center; overflow:hidden; border-radius:8px; background:linear-gradient(135deg,#1b1b20,#121215); font-size:1.2rem; }.song-art img { width:100%; height:100%; object-fit:cover; }.song-meta { min-width:0; flex:1; display:flex; flex-direction:column; }.song-meta strong,.song-meta small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.song-meta strong { font-size:.9rem; }.song-meta small { color:#8e8e93; font-size:.78rem; margin-top:3px; }.song-dur { color:#6a6a70; font-size:.8rem; font-variant-numeric:tabular-nums; }.song-play { color:#8e8e93; font-size:.8rem; margin:0 6px; }.song-row:hover .song-play { color:var(--accent,#b8ff2c); } .song-main { transition: transform .18s ease; } .song-row:hover .song-main { transform: translateX(3px); }.card-row { display:flex; gap:16px; overflow-x:auto; padding:3px 4px 12px; scrollbar-width:none; -ms-overflow-style:none; }.card-row::-webkit-scrollbar { display:none; }.browse-card { flex:0 0 150px; border:0; padding:0; color:#eee; background:none; text-align:left; cursor:pointer; transition: transform .2s ease; }.browse-card:hover { transform: translateY(-3px); }.card-art { aspect-ratio:1; display:grid; place-items:center; overflow:hidden; border-radius:14px; background:linear-gradient(135deg,#1b1b20,#121215); font-size:2.5rem; margin-bottom:9px; transition:.2s; }.browse-card:hover .card-art { transform:scale(1.03); box-shadow:0 12px 30px #0009; }.card-art img { width:100%; height:100%; object-fit:cover; }.browse-card strong,.browse-card>span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.browse-card strong { font-size:.86rem; }.browse-card>span { color:#8e8e93; font-size:.76rem; margin-top:3px; }  .new-playlist { border:1px solid #ffffff1c; border-radius:8px; padding:6px 8px; color:#ddd; background:#ffffff0b; cursor:pointer; margin-left:12px; }.sheet-backdrop { position:fixed; inset:0; z-index:90; display:flex; align-items:flex-end; justify-content:center; background:#000a; }.picker-sheet { display:flex; flex-direction:column; width:min(560px,100%); max-height:85vh; padding:14px 20px calc(18px + env(safe-area-inset-bottom)); border:1px solid #ffffff1c; border-bottom:0; border-radius:22px 22px 0 0; background:#1b1b22; box-shadow:0 -18px 60px #000a; transform:translateZ(0); transition:transform .25s cubic-bezier(.2,.8,.2,1); }.picker-sheet.dragging { transition:none; }.sheet-grab { width:42px; height:4px; flex:0 0 auto; margin:0 auto 12px; border-radius:999px; background:#ffffff2b; }.sheet-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }.sheet-head h2 { margin:0; font-size:1.05rem; }.sheet-track { margin:4px 0 0; color:#8e8e93; font-size:.82rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.sheet-close { flex:0 0 auto; width:30px; height:30px; border:0; border-radius:50%; color:#aaa; background:#ffffff0b; cursor:pointer; font-size:1.2rem; line-height:1; }.sheet-close:hover { color:#fff; background:#ffffff18; }.sheet-search { position:relative; display:flex; align-items:center; margin:14px 0 10px; }.sheet-search input { box-sizing:border-box; width:100%; padding:11px 88px 11px 13px; border:1px solid #ffffff1c; border-radius:11px; background:#0004; color:#fff; outline:none; font:inherit; }.sheet-search input:focus { border-color:var(--accent,#b8ff2c); }.sheet-checking { display:none; position:absolute; right:13px; color:#6a6a70; font-size:.72rem; pointer-events:none; }.sheet-checking.visible { display:block; }.sheet-list { display:flex; flex:1; min-height:0; flex-direction:column; gap:6px; overflow-y:auto; overscroll-behavior:contain; padding:2px 4px 2px 0; scrollbar-width:thin; scrollbar-color:#ffffff2b transparent; }.sheet-list::-webkit-scrollbar { width:6px; }.sheet-list::-webkit-scrollbar-track { background:transparent; }.sheet-list::-webkit-scrollbar-thumb { border-radius:999px; background:#ffffff2b; }.sheet-list::-webkit-scrollbar-thumb:hover { background:#ffffff4a; }.sheet-item { display:flex; align-items:center; gap:11px; width:100%; border:0; border-radius:12px; padding:10px 12px; color:#eee; background:#ffffff08; text-align:left; cursor:pointer; }.sheet-item:not(:disabled):hover { background:#ffffff14; }.sheet-item:disabled { cursor:default; opacity:.8; }.sheet-art { width:40px; height:40px; flex:0 0 auto; display:grid; place-items:center; overflow:hidden; border-radius:8px; background:linear-gradient(135deg,#1b1b20,#121215); font-size:1rem; }.sheet-art img { width:100%; height:100%; object-fit:cover; }.sheet-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.88rem; }.sheet-count { color:#6a6a70; font-size:.75rem; }.sheet-badge { flex:0 0 auto; padding:3px 9px; border:1px solid #2d5e3a; border-radius:999px; color:#8fd6a2; background:#1d3323; font-size:.68rem; font-weight:600; }.sheet-empty { color:#6a6a70; font-size:.85rem; padding:20px 4px; text-align:center; }.sheet-foot { display:flex; justify-content:flex-end; margin-top:14px; padding-top:12px; border-top:1px solid #ffffff0c; }.sheet-foot button { padding:9px 15px; border:0; border-radius:8px; color:#eee; background:#ffffff12; cursor:pointer; }.modal-backdrop { position:fixed;inset:0;z-index:90;display:grid;place-items:center;background:#0009; }.modal { width:min(420px,calc(100vw - 32px)); padding:26px; border:1px solid #ffffff1c; border-radius:18px; background:#1b1b22; box-shadow:0 25px 70px #0009; }.modal h2 { margin-top:0; }.modal input,.modal textarea { box-sizing:border-box;width:100%;margin:8px 0;padding:11px;border:1px solid #ffffff1c;border-radius:9px;background:#0004;color:#fff; }.modal textarea { min-height:90px; }.modal>div { display:flex;justify-content:flex-end;gap:8px;margin-top:12px; }.modal button { padding:9px 15px;border:0;border-radius:8px;cursor:pointer; }.modal .primary { background:#fff;color:#111; }
+  .player { position: fixed; z-index: 30; left: 18px; right: 18px; bottom: 18px; display: flex; align-items: center; gap: 22px; min-height: 68px; padding: 12px 18px; border: 1px solid color-mix(in srgb, var(--accent, #b8ff2c) 24%, transparent); border-radius: 16px; background: linear-gradient(120deg, color-mix(in srgb, var(--accent, #b8ff2c) 9%, #17171c) 0%, #17171cd9 65%); box-shadow: 0 15px 45px #0009, 0 0 42px color-mix(in srgb, var(--accent, #b8ff2c) 16%, transparent); backdrop-filter: blur(20px); }.now { display:flex; align-items:center; gap:10px; width: 25%; min-width: 170px; }  .controls { display:flex;align-items:center;gap:14px; }.controls .secondary { width:24px;font-size:.8rem;opacity:.55; }.controls .secondary:hover { opacity:1; }.controls .secondary.enabled { opacity:1; }.controls button { border:0;background:none;color:#aaa;cursor:pointer;font-size:1rem; transition: color .15s ease; }.controls button:hover { color:#ffffff; }.controls button.enabled { color:var(--accent,#b8ff2c); }.controls .pause { width:38px;height:38px;border-radius:50%;color:#111;background:#ffffff; box-shadow:0 0 18px color-mix(in srgb, var(--accent,#b8ff2c) 45%, transparent); will-change: transform; }.progress { display:flex;align-items:center;gap:10px;flex:1;color:#8e8e93;font-size:.72rem; }.progress input { flex:1; accent-color:var(--accent,#b8ff2c); }.volume { display:flex;align-items:center;gap:5px;color:#aaa; }.volume input { width:75px;accent-color:var(--accent,#b8ff2c); }.queue-toggle .label,.expand-toggle .label,.pip-toggle .label { margin-left:5px; font-size:.74rem; }
   html.reduce-motion *, html.reduce-motion *::before, html.reduce-motion *::after { animation: none !important; transition: none !important; }
-  .queue-drawer { position:fixed; z-index:40; top:0; right:0; bottom:0; width:min(360px,92vw); padding:24px 16px; overflow:auto; color:#f4f4f5; background:rgba(10,10,12,.75); box-shadow:-20px 0 60px #0008; backdrop-filter:blur(24px); }.queue-tabs { display:grid; grid-template-columns:1fr 1fr; gap:4px; margin:0 0 10px; padding:4px; border:1px solid #ffffff0d; border-radius:10px; background:#ffffff08; }.queue-tabs button { border:0; border-radius:7px; padding:8px 6px; color:#a1a1aa; background:transparent; cursor:pointer; font-size:.74rem; font-weight:600; transition:background .15s ease, color .15s ease; }.queue-tabs button:hover { color:#fff; background:#ffffff0b; }.queue-tabs button.active { color:#111; background:#fff; box-shadow:0 3px 10px #0005; }.queue-tabs button span { margin-left:3px; color:inherit; opacity:.65; font-weight:400; }.queue-recommendations { display:flex; flex-direction:column; gap:2px; }.queue-recommendation-row { display:flex; align-items:center; border-radius:6px; transition:background .15s ease; }.queue-recommendation-row:hover { background:#ffffff0d; }.queue-recommendation-row .queue-item { padding:7px 4px; }.queue-add { width:30px; height:30px; border:0; border-radius:50%; color:#a1a1aa; background:none; cursor:pointer; font-size:1.1rem; }.queue-add:hover { color:#fff; background:#ffffff18; }.queue-empty-state { display:flex; flex-direction:column; gap:5px; align-items:center; justify-content:center; min-height:220px; color:#71717a; text-align:center; }.queue-empty-state strong { color:#a1a1aa; font-size:.86rem; }.queue-empty-state span { font-size:.76rem; }.queue-head,.upcoming-head { display:flex; align-items:center; justify-content:space-between; }.queue-drawer.over-theatre { z-index:200; }.sheet-backdrop.over-theatre { z-index:210; }.queue-head h2 { margin:0 0 16px; color:#ffffffed; font-family:var(--font-ui),ui-sans-serif,sans-serif; font-size:.82rem; font-weight:650; letter-spacing:.08em; text-transform:uppercase; }.queue-head>button,.upcoming-head button { border:0;background:none;color:#aaa;cursor:pointer;font-size:1.5rem; }.queue-head .queue-close { display:grid; place-items:center; width:30px; height:30px; margin-top:-5px; border:1px solid #ffffff12; border-radius:50%; color:#ffffff8c; background:#ffffff08; transition:background .18s ease,color .18s ease,transform .18s ease; }.queue-head .queue-close:hover { color:#fff; background:#ffffff16; transform:scale(1.05); }.queue-head .queue-close svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }.queue-section { padding:14px 0; }.queue-section h3 { margin:0 0 10px;font-size:.72rem;text-transform:uppercase;letter-spacing:.14em;color:#a1a1aa; }.queue-section h3 span { color:#71717a;font-weight:400; }.history-row,.queue-row { border-radius:6px; }.history-row { display:flex;align-items:center;gap:10px;padding:8px;color:#a1a1aa; }  .queue-row { display:flex;align-items:center;margin:2px 0;transition:background .15s ease, transform .18s ease, opacity .18s ease; }.queue-row:hover { background:rgba(255,255,255,.05); }.queue-row.dragging { transform: scale(1.03); opacity:.65; background:rgba(255,255,255,.06); }.queue-item { display:flex;align-items:center;gap:10px;flex:1;min-width:0;border:0;padding:8px;background:none;color:#eee;text-align:left;cursor:pointer; }.queue-art { width:40px;height:40px;flex:0 0 auto;display:grid;place-items:center;overflow:hidden;border-radius:6px;background:linear-gradient(135deg,#252331,#4d3640);font-size:.9rem; }.queue-art img { width:100%;height:100%;object-fit:cover; }.queue-title { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.86rem;font-weight:600; }.queue-title small { display:block;color:#a1a1aa;font-weight:400;margin-top:2px;font-size:.74rem; }.grip { color:#555;opacity:0;padding:0 4px;font-size:.9rem;cursor:grab;transition:opacity .15s ease; }.queue-row:hover .grip { opacity:1; }.remove { opacity:0;border:0;background:none;color:#fca5a5;cursor:pointer;font-size:1.1rem;padding:8px 10px; }.queue-row:hover .remove { opacity:1; }.empty { color:#71717a;font-size:.85rem;padding:4px; }.upcoming-head button { font-size:.75rem;border:0;background:none;color:#aaa;cursor:pointer; }.upcoming-head button:disabled { opacity:.4; }.now-menu { color:#71717a; }.now-menu .dot-btn { font-size:.95rem; }@media(max-width:720px){main{padding:24px 16px}.pl.hero{grid-column:auto;grid-template-columns:96px 1fr}.pl.hero .pl-art{width:96px}.player{left:8px;right:8px;bottom:8px;flex-wrap:wrap;gap:8px}.now{width:100%}.progress{order:3;width:100%}.volume{display:none}.queue-toggle .label,.expand-toggle .label,.pip-toggle .label{display:none}}
+  .queue-drawer { position:fixed; z-index:40; top:0; right:0; bottom:0; width:min(360px,92vw); padding:24px 16px; overflow:auto; color:#ffffff; background:rgba(10,10,12,.75); box-shadow:-20px 0 60px #0008; backdrop-filter:blur(24px); }.queue-tabs { display:grid; grid-template-columns:1fr 1fr; gap:4px; margin:0 0 10px; padding:4px; border:1px solid #ffffff0d; border-radius:10px; background:#ffffff08; }.queue-tabs button { border:0; border-radius:7px; padding:8px 6px; color:#8e8e93; background:transparent; cursor:pointer; font-size:.74rem; font-weight:600; transition:background .15s ease, color .15s ease; }.queue-tabs button:hover { color:#fff; background:#ffffff0b; }.queue-tabs button.active { color:#111; background:#fff; box-shadow:0 3px 10px #0005; }.queue-tabs button span { margin-left:3px; color:inherit; opacity:.65; font-weight:400; }.queue-recommendations { display:flex; flex-direction:column; gap:2px; }.queue-recommendation-row { display:flex; align-items:center; border-radius:6px; transition:background .15s ease; }.queue-recommendation-row:hover { background:#ffffff0d; }.queue-recommendation-row .queue-item { padding:7px 4px; }.queue-add { width:30px; height:30px; border:0; border-radius:50%; color:#8e8e93; background:none; cursor:pointer; font-size:1.1rem; }.queue-add:hover { color:#fff; background:#ffffff18; }.queue-empty-state { display:flex; flex-direction:column; gap:5px; align-items:center; justify-content:center; min-height:220px; color:#6a6a70; text-align:center; }.queue-empty-state strong { color:#8e8e93; font-size:.86rem; }.queue-empty-state span { font-size:.76rem; }.queue-head,.upcoming-head { display:flex; align-items:center; justify-content:space-between; }.queue-drawer.over-theatre { z-index:200; }.sheet-backdrop.over-theatre { z-index:210; }.queue-head h2 { margin:0 0 16px; color:#ffffffed; font-family:var(--font-ui),ui-sans-serif,sans-serif; font-size:.82rem; font-weight:650; letter-spacing:.08em; text-transform:uppercase; }.queue-head>button,.upcoming-head button { border:0;background:none;color:#aaa;cursor:pointer;font-size:1.5rem; }.queue-head .queue-close { display:grid; place-items:center; width:30px; height:30px; margin-top:-5px; border:1px solid #ffffff12; border-radius:50%; color:#ffffff8c; background:#ffffff08; transition:background .18s ease,color .18s ease,transform .18s ease; }.queue-head .queue-close:hover { color:#fff; background:#ffffff16; transform:scale(1.05); }.queue-head .queue-close svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }.queue-section { padding:14px 0; }.queue-section h3 { margin:0 0 10px;font-size:.72rem;text-transform:uppercase;letter-spacing:.14em;color:#8e8e93; }.queue-section h3 span { color:#6a6a70;font-weight:400; }.history-row,.queue-row { border-radius:6px; }.history-row { display:flex;align-items:center;gap:10px;padding:8px;color:#8e8e93; }  .queue-row { display:flex;align-items:center;margin:2px 0;transition:background .15s ease, transform .18s ease, opacity .18s ease; }.queue-row:hover { background:rgba(255,255,255,.05); }.queue-row.dragging { transform: scale(1.03); opacity:.65; background:rgba(255,255,255,.06); }.queue-item { display:flex;align-items:center;gap:10px;flex:1;min-width:0;border:0;padding:8px;background:none;color:#eee;text-align:left;cursor:pointer; }.queue-art { width:40px;height:40px;flex:0 0 auto;display:grid;place-items:center;overflow:hidden;border-radius:6px;background:linear-gradient(135deg,#1b1b20,#121215);font-size:.9rem; }.queue-art img { width:100%;height:100%;object-fit:cover; }.queue-title { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.86rem;font-weight:600; }.queue-title small { display:block;color:#8e8e93;font-weight:400;margin-top:2px;font-size:.74rem; }.grip { color:#555;opacity:0;padding:0 4px;font-size:.9rem;cursor:grab;transition:opacity .15s ease; }.queue-row:hover .grip { opacity:1; }.remove { opacity:.6;border:0;background:none;color:#fca5a5;cursor:pointer;font-size:1.1rem;padding:8px 10px; }.queue-row:hover .remove,.remove:focus-visible { opacity:1; }.remove:hover { color:#fecaca; }.empty { color:#6a6a70;font-size:.85rem;padding:4px; }.upcoming-head button { font-size:.75rem;border:0;background:none;color:#aaa;cursor:pointer; }.upcoming-head button:disabled { opacity:.4; }.now-menu .dot-btn { font-size:.95rem; }@media(max-width:720px){main{padding:24px 16px}.pl.hero{grid-column:auto;grid-template-columns:96px 1fr}.pl.hero .pl-art{width:96px}.player{left:8px;right:8px;bottom:8px;flex-wrap:wrap;gap:8px}.now{width:100%}.progress{order:3;width:100%}.volume{display:none}.queue-toggle .label,.expand-toggle .label,.pip-toggle .label{display:none}}
+  .setup.welcome { box-sizing: border-box; width: min(760px, 100%); margin: 4vh auto 24px; padding: 26px; max-height: calc(100vh - 48px); overflow-y: auto; }
+  .welcome-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 22px; }
+  .welcome-brand { display: inline-flex; align-items: center; gap: 10px; color: #cfc7bb; font-size: .88rem; font-weight: 700; letter-spacing: .02em; }
+  .welcome-mark { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; background: linear-gradient(135deg, #7c5fc7, #d18564); color: #fff; font-size: .85rem; }
+  .welcome-gear { display: grid; place-items: center; width: 38px; height: 38px; border: 1px solid #ffffff1f; border-radius: 12px; color: #d4d4d8; background: #ffffff0e; cursor: pointer; font-size: 1.05rem; transition: .18s; }
+  .welcome-gear:hover { color: #fff; background: #ffffff1c; }
+  .welcome-hero { margin-bottom: 22px; }
+  .welcome-hero h1 { margin: 0 0 12px; line-height: 1.03; }
+  .welcome-sub { margin: 0; max-width: 56ch; color: #8e8e93; font-size: .92rem; line-height: 1.6; }
+  .welcome-action { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .welcome-connect { display: inline-flex; align-items: center; gap: 10px; padding: 15px 26px; border: 0; border-radius: 14px; color: #14100f; background: linear-gradient(135deg, #f4e7d7, #e5cbb3); font-size: .98rem; font-weight: 800; letter-spacing: .01em; cursor: pointer; box-shadow: 0 12px 34px #0008; transition: transform .16s ease, box-shadow .16s ease, opacity .16s ease; }
+  .welcome-connect:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 16px 42px #000a; }
+  .welcome-connect:disabled { opacity: .72; cursor: progress; }
+  .welcome-connect-mark { font-size: .7rem; }
+  .welcome-cancel { border: 0; background: none; color: #8f8f98; font-size: .82rem; cursor: pointer; text-decoration: underline; }
+  .welcome-cancel:hover { color: #d4d4d8; }
+  .welcome-status { margin: 16px 0 0; color: #8e8e93; font-size: .86rem; line-height: 1.55; }
+  .welcome-status.warn { color: #f0b37e; }
+  .welcome-link { border: 0; padding: 0; background: none; color: #8e8e93; font-size: .78rem; cursor: pointer; text-decoration: underline; }
+  .welcome-link:hover { color: #e4e4e7; }
+
+  .welcome-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 22px; color: #6a6a70; font-size: .78rem; }
+  .welcome-dot { color: #52525b; }@media (max-width: 640px){ .setup.welcome { margin: 16px auto; padding: 20px; } .welcome-connect { width: 100%; justify-content: center; } }
+  /* --- Alpine theme --- */
+  .app-root { color: var(--text); background: var(--bg); font-family: var(--font); --font-ui: var(--font); --font-display: var(--font); }
+  .app-root h1 { font-family: var(--font); font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+  .global-search { border: 1px solid var(--hairline); border-radius: 999px; color: var(--text); background: rgba(255,255,255,.04); }
+  .global-search:focus { border-color: var(--accent-line); box-shadow: none; }
+  .loading, .setup { color: var(--text); }
+  .toast { position: fixed; left: 50%; bottom: 28px; z-index: 130; max-width: min(92vw,440px); padding: 11px 18px; border: 1px solid var(--hairline); border-radius: 999px; color: var(--text); background: rgba(18,18,21,.88); box-shadow: var(--shadow); backdrop-filter: blur(18px); font: 500 13px var(--font); text-align: center; }
+  .queue-drawer { width: min(380px,92vw); padding: 20px 16px; color: var(--text); background: linear-gradient(180deg,rgba(18,18,21,.96) 0%,rgba(18,18,21,.97) 100%); border-left: 1px solid var(--hairline); box-shadow: -16px 0 40px rgba(0,0,0,.22); backdrop-filter: blur(18px); }
+  .queue-head h2 { margin: 0 0 16px; color: var(--dim); font: 600 12px var(--font); letter-spacing: .04em; text-transform: uppercase; }
+  .queue-tabs { gap: 4px; margin: 0 0 12px; padding: 4px; border: 1px solid var(--hairline); border-radius: 999px; background: rgba(255,255,255,.04); }
+  .queue-tabs button { min-height: 36px; padding: 8px 10px; border-radius: 999px; color: var(--dim); font: 500 13px var(--font); }
+  .queue-tabs button:hover { color: var(--text); background: rgba(255,255,255,.05); }
+  .queue-tabs button.active { color: var(--accent); background: var(--accent-soft); box-shadow: none; }
+  .queue-row { min-height: 54px; border-radius: 12px; transition: background var(--ease); }
+  .queue-row:hover { background: rgba(255,255,255,.05); }
+  .queue-row.dragging { background: var(--accent-soft); box-shadow: none; }
+  .queue-art { border-radius: 10px; background: rgba(255,255,255,.06); }
+  .queue-title { color: var(--text); font-size: 13px; }
+  .queue-title small { color: var(--dim); font-size: 12px; }
+  .queue-section h3, .upcoming-head h3 { color: var(--dim); font: 600 12px var(--font); letter-spacing: .04em; text-transform: uppercase; }
+  .queue-section h3 span, .upcoming-head h3 span { color: var(--dim); font-weight: 500; }
+  .upcoming-head button { min-height: 32px; padding: 6px 12px; border: 1px solid var(--hairline); border-radius: 999px; color: var(--dim); background: rgba(255,255,255,.04); font: 500 12px var(--font); }
+  .upcoming-head button:hover { color: var(--accent); border-color: var(--accent-line); }
+  .queue-add { width: 36px; height: 36px; border-radius: 999px; color: var(--dim); }
+  .queue-add:hover { color: var(--accent); background: var(--accent-soft); }
+  .empty, .queue-empty-state { color: var(--dim); }
+  .modal-backdrop, .sheet-backdrop { background: rgba(5,5,6,.7); backdrop-filter: blur(8px); }
+  .modal { padding: 24px; border: 1px solid var(--hairline); border-radius: 20px; color: var(--text); background: linear-gradient(180deg,#121215 0%,#0d0d10 100%); box-shadow: var(--shadow); font-family: var(--font); }
+  .modal h2 { font-size: 20px; font-weight: 600; }
+  .modal input, .modal textarea { padding: 11px 14px; border: 1px solid var(--hairline); border-radius: 12px; color: var(--text); background: rgba(255,255,255,.04); font: 400 14px var(--font); }
+  .modal input:focus, .modal textarea:focus { outline: none; border-color: var(--accent-line); }
+  .modal button { min-height: 42px; padding: 10px 18px; border: 1px solid var(--hairline); border-radius: 999px; color: var(--text); background: rgba(255,255,255,.05); font: 500 13px var(--font); }
+  .modal button:hover { color: var(--accent); border-color: var(--accent-line); }
+  .modal button.primary { border-color: transparent; color: #050506; background: var(--accent); font-weight: 600; }
+  .picker-sheet { border: 1px solid var(--hairline); border-radius: 20px 20px 0 0; color: var(--text); background: linear-gradient(180deg,#121215 0%,#0d0d10 100%); box-shadow: var(--shadow); backdrop-filter: blur(18px); }
+  .sheet-grab { background: rgba(255,255,255,.18); }
+  .sheet-head h2 { font-size: 18px; font-weight: 600; }
+  .sheet-track { color: var(--dim); font-size: 13px; }
+  .sheet-close { width: 36px; height: 36px; border: 1px solid var(--hairline); border-radius: 999px; color: var(--dim); background: rgba(255,255,255,.04); }
+  .sheet-close:hover { color: var(--accent); }
+  .sheet-search input { padding: 10px 14px; border: 1px solid var(--hairline); border-radius: 999px; color: var(--text); background: rgba(255,255,255,.04); font: 400 14px var(--font); }
+  .sheet-checking { color: var(--dim); }
+  .sheet-item { min-height: 56px; border-radius: 12px; color: var(--text); }
+  .sheet-item:hover { background: rgba(255,255,255,.05); }
+  .sheet-art { border-radius: 10px; background: rgba(255,255,255,.06); }
+  .sheet-name { font-size: 14px; font-weight: 500; }
+  .sheet-count { color: var(--dim); }
+  .sheet-badge { color: var(--accent); }
+  .sheet-empty { color: var(--dim); font-size: 13px; }
+  .setup.welcome { border: 1px solid var(--hairline); border-radius: 20px; color: var(--text); background: linear-gradient(180deg,#121215 0%,#0d0d10 100%); }
+  .welcome-mark { border: 1px solid var(--accent-line); border-radius: 10px; color: var(--accent); background: var(--accent-soft); }
+  .welcome-brand { color: var(--text); font-size: 14px; font-weight: 600; }
+  .welcome-hero h1 { font-family: var(--font); font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+  .welcome-sub { color: var(--dim); font-size: 14px; }
+  .welcome-connect { padding: 14px 24px; border-radius: 999px; color: #050506; background: var(--accent); font-size: 14px; font-weight: 600; box-shadow: none; }
+  .welcome-connect:hover:not(:disabled) { box-shadow: none; background: #cbff6b; }
+  .welcome-gear { border: 1px solid var(--hairline); border-radius: 999px; color: var(--dim); background: rgba(255,255,255,.04); }
+  .welcome-cancel, .welcome-link, .welcome-foot { color: var(--dim); }
+  .welcome-status { color: var(--dim); font-size: 13px; }
+  .drop-overlay { background: rgba(5,5,6,.72); }
+  .drop-card { border: 1px dashed var(--accent-line); border-radius: 20px; color: var(--text); background: rgba(18,18,21,.92); backdrop-filter: blur(18px); }
+  .drop-card strong { font-family: var(--font); font-size: 18px; font-weight: 600; }
+  .drop-card span { color: var(--dim); }
 </style>
