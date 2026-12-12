@@ -11,6 +11,7 @@ import re
 import hashlib
 import math
 import socket
+import secrets
 import signal
 import threading
 import time
@@ -22,7 +23,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from functools import wraps
-from flask import Flask, jsonify, request, send_file, send_from_directory, Response, stream_with_context
+from flask import Flask, g, has_app_context, jsonify, request, send_file, send_from_directory, Response, stream_with_context
 from flask_cors import CORS
 
 
@@ -50,7 +51,10 @@ try:
     from .media_engine import media_engine_bp
 except ImportError:
     from media_engine import media_engine_bp
-
+try:
+    from . import chrome_login
+except ImportError:
+    import chrome_login
 try:
     from .matcher import backfill_listens, ingest_track
     from .providers.soundcloud import SoundCloudProvider
@@ -58,6 +62,8 @@ try:
     from .party import PARTY_STORE, PartyStore
     from .lyrics_yrc import build_cadence_lines, fetch_netease_yrc
     from .tunnel import TUNNEL_MANAGER
+    from .remote_access import RemoteAccess
+    from .registry import DeviceRegistry
 except ImportError:
     from matcher import backfill_listens, ingest_track
     from providers.soundcloud import SoundCloudProvider
@@ -65,17 +71,81 @@ except ImportError:
     from party import PARTY_STORE, PartyStore
     from lyrics_yrc import build_cadence_lines, fetch_netease_yrc
     from tunnel import TUNNEL_MANAGER
+    from remote_access import RemoteAccess
+    from registry import DeviceRegistry
+
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
 app.register_blueprint(media_engine_bp)
 
 
+def _request_host():
+    """Host header without its port, lower-cased."""
+    return (request.host or '').split(':')[0].strip('[]').lower()
+
+
+LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1', 'tauri.localhost'}
+
+# Only the desktop shell gets the full API. A tunnel and a DNS-rebinding page
+# both reach Flask from a loopback address, so the Host header - not the source
+# IP - is what separates the trusted shell from a remote caller. Everything else
+# gets the phone surface: the remote page, its assets, party rooms, search and
+# lyrics, plus the three playback endpoints behind a paired device token.
+REMOTE_PUBLIC_PREFIXES = (
+    '/remote', '/mobile', '/party', '/mobile-manifest.webmanifest', '/mobile-sw.js',
+    '/mobile-icon.svg', '/mobile-icon.png', '/jsQR.js', '/favicon.ico',
+    '/api/party/',
+)
+REMOTE_TOKEN_PATHS = {'/api/remote/state', '/api/remote/command', '/api/remote/commands/ack',
+                      '/api/remote/wait'}
+# Offline downloads and library health are phone features too, so they join
+# the paired-device surface instead of being locked to the desktop.
+REMOTE_TOKEN_PREFIXES = ('/api/proxy/', '/api/stream-cache/', '/api/tracks/',
+                         '/api/downloads', '/api/auto-playlists',
+                         # Backdrop loops for the phone's Now screen.
+                         '/api/media/', '/media/',
+                         # A paired phone can play the SoundCloud source too.
+                         '/api/soundcloud/')
+
+# A phone on mobile data waits on the tunnel for every library read. Keep the
+# last good answer per key for two minutes so a reopen is instant; ?refresh=1
+# skips it. Desktop callers always get live data.
+PHONE_CACHE_TTL = 900
+PHONE_CACHE = {}
+PHONE_CACHE_LOCK = threading.Lock()
+
+
+def phone_cache_read(key):
+    if request.args.get('refresh') == '1' or _is_local_client():
+        return None
+    with PHONE_CACHE_LOCK:
+        entry = PHONE_CACHE.get(key)
+        if entry and time.time() - entry[0] < PHONE_CACHE_TTL:
+            return entry[1]
+    return None
+
+
+def phone_cache_write(key, value):
+    if _is_local_client():
+        return
+    with PHONE_CACHE_LOCK:
+        PHONE_CACHE[key] = (time.time(), value)
+        if len(PHONE_CACHE) > 64:
+            for stale in sorted(PHONE_CACHE, key=lambda item: PHONE_CACHE[item][0])[:16]:
+                PHONE_CACHE.pop(stale, None)
+
+
+def _is_local_client():
+    addr = str(request.remote_addr or '')
+    local_addr = addr in ('127.0.0.1', '::1') or addr.startswith('127.')
+    return local_addr and _request_host() in LOOPBACK_HOSTS
+
+
 def local_only(fn):
     @wraps(fn)
     def wrapped(*args, **kwargs):
-        addr = str(request.remote_addr or '')
-        if addr not in ('127.0.0.1', '::1') and not addr.startswith('127.') and not addr.endswith('127.0.0.1'):
+        if not _is_local_client():
             return jsonify({'error': 'Forbidden: endpoint restricted to local host'}), 403
         return fn(*args, **kwargs)
     return wrapped
@@ -93,6 +163,9 @@ REMOTE_STATE = {
     "volume": 1.0,
     "shuffle": False,
     "repeat": "off",
+    # Crossfade travels with the state so the phone fades the same way.
+    "crossfade": False,
+    "crossfade_seconds": 4.0,
     "queue": [],
     "lyrics": [],
     "updated_at": 0.0,
@@ -100,8 +173,9 @@ REMOTE_STATE = {
 REMOTE_COMMANDS = []
 REMOTE_COMMAND_ID = 0
 REMOTE_COMMAND_TTL = 60
-REMOTE_ACTIONS = {"toggle_play", "previous", "next", "seek", "set_volume",
-                  "toggle_shuffle", "toggle_repeat", "play_track"}
+REMOTE_ACTIONS = {"toggle_play", "set_playing", "previous", "next", "seek",
+                  "set_volume", "toggle_shuffle", "toggle_repeat", "play_track",
+                  "queue_track", "queue_remove", "queue_move", "queue_clear"}
 
 
 def prune_remote_commands(now=None):
@@ -110,6 +184,11 @@ def prune_remote_commands(now=None):
     REMOTE_COMMANDS[:] = [command for command in REMOTE_COMMANDS
                           if command.get("created_at", now) >= cutoff]
 
+# The published phone app (web/) is a separate origin; it may call the phone
+# surface only, and only with a paired device token.
+REMOTE_SITE_URL = os.environ.get("YTM_REMOTE_SITE", "https://myriddim-remote-as394t.freebuff.site").rstrip("/")
+REMOTE_SITE_ORIGINS = [origin for origin in (REMOTE_SITE_URL, os.environ.get("YTM_REMOTE_SITE_PREVIEW", "").rstrip("/")) if origin]
+
 # The app holds the user's real Google session cookies, so only the local
 # frontend/backend origins may read responses. A wildcard here would let any
 # website loaded in the browser silently read localhost API responses.
@@ -117,7 +196,30 @@ CORS(app, origins=[
     "http://localhost:5173", "http://127.0.0.1:5173",
     "http://localhost:5178", "http://127.0.0.1:5178",
     "http://tauri.localhost", "https://tauri.localhost",
-] + [origin.strip().rstrip('/') for origin in os.getenv('YTM_CORS_ORIGINS', '').split(',') if origin.strip()])
+] + REMOTE_SITE_ORIGINS + [origin.strip().rstrip('/') for origin in os.getenv('YTM_CORS_ORIGINS', '').split(',') if origin.strip()])
+
+@app.before_request
+def guard_api_surface():
+    """Full API for the desktop shell, phone remote surface for everyone else."""
+    if request.method == 'OPTIONS' or _is_local_client():
+        return None
+    path = request.path
+    if path in ('/api/remote/pair', '/api/remote/resume'):
+        return None
+    token_scoped = (path in REMOTE_TOKEN_PATHS
+                    or path.startswith(REMOTE_TOKEN_PREFIXES)
+                    or (request.method == 'GET'
+                        and (path == '/api/playlists' or path.startswith('/api/playlist/'))))
+    if token_scoped:
+        token = request.headers.get('X-Remote-Token') or request.args.get('token') or ''
+        if not REMOTE_ACCESS.authorized(token):
+            return jsonify({'error': 'Pair this phone with the code shown in the player', 'pair': True}), 401
+        return None
+    if path.startswith(REMOTE_PUBLIC_PREFIXES):
+        return None
+    if path.startswith('/api/'):
+        return jsonify({'error': 'Locked: only the paired phone remote is available here'}), 403
+    return jsonify({'error': 'Not available'}), 404
 
 ROOT = Path(__file__).resolve().parent.parent
 UPDATE_LOCK = threading.Lock()
@@ -165,13 +267,19 @@ def system_public_url():
 
 
 @app.post("/api/party/create")
+@local_only
 def party_create():
     data = request.get_json(silent=True) or {}
-    room = PARTY_STORE.create_room(clean(data.get("host_name")) or "Host")
+    try:
+        room, host_token = PARTY_STORE.create_room(clean(data.get("host_name")) or "Host")
+    except RuntimeError as error:
+        return jsonify({"error": str(error)}), 429
     settings = data.get("settings")
     if isinstance(settings, dict):
         PartyStore.update_settings(room, settings)
-    return jsonify({"code": room.code, "room_code": room.code, "invite_url": party_invite_url(room.code), **room.public_state()}), 201
+    return jsonify({"code": room.code, "room_code": room.code,
+                    "host_token": host_token,
+                    "invite_url": party_invite_url(room.code), **room.public_state()}), 201
 
 
 def _lan_ip():
@@ -215,9 +323,23 @@ def party_invite_url(code):
     return f"http://{_lan_ip()}:{port}/party?room={urllib.parse.quote(str(code), safe='')}"
 
 
+def _party_host(room, data):
+    """Return None only when the caller proves it holds this room's token."""
+    token = clean(request.headers.get("X-Party-Host") or (data or {}).get("host_token"))
+    if room.host_token_ok(token):
+        return None
+    return jsonify({"error": "Host action denied"}), 403
+
+
 @app.post("/api/party/close")
 def party_close():
     data = request.get_json(silent=True) or {}
+    room = PARTY_STORE.get_room(clean(data.get("code")))
+    if not room:
+        return jsonify({"error": "Room not found"}), 404
+    denied = _party_host(room, data)
+    if denied:
+        return denied
     closed = PARTY_STORE.close_room(clean(data.get("code")))
     if not closed:
         return jsonify({"error": "Room not found"}), 404
@@ -234,6 +356,9 @@ def _party_room_and_guest():
     guest = PartyStore.touch(room, guest_id) if guest_id else None
     if not guest:
         return room, None, (jsonify({"error": "Unknown guest — rejoin the party", "rejoin": True}), 401)
+    token = clean(request.args.get("guest_token") or (request.get_json(silent=True) or {}).get("guest_token"))
+    if not PartyStore.guest_token_ok(room, guest.id, token):
+        return room, None, (jsonify({"error": "Guest token missing or wrong — rejoin the party", "rejoin": True}), 403)
     return room, guest, None
 
 
@@ -243,8 +368,9 @@ def party_join():
     room = PARTY_STORE.get_room(clean(data.get("code")))
     if not room:
         return jsonify({"error": "Room not found"}), 404
-    guest = PartyStore.join(room, clean(data.get("name")))
-    return jsonify({"success": True, "guest_id": guest.id, "name": guest.name, **room.public_state()}), 201
+    guest, guest_token = PartyStore.join(room, clean(data.get("name")))
+    return jsonify({"success": True, "guest_id": guest.id, "guest_token": guest_token,
+                    "name": guest.name, **room.public_state()}), 201
 
 
 @app.get("/api/party/queue")
@@ -271,6 +397,8 @@ def party_request_track():
     guest = PartyStore.touch(room, clean(data.get("guest_id")))
     if not guest:
         return jsonify({"error": "Unknown guest — rejoin the party", "rejoin": True}), 401
+    if not PartyStore.guest_token_ok(room, guest.id, clean(data.get("guest_token"))):
+        return jsonify({"error": "Guest token missing or wrong — rejoin the party", "rejoin": True}), 403
     track = data.get("track")
     if not isinstance(track, dict):
         return jsonify({"error": "Track must be an object"}), 400
@@ -299,6 +427,8 @@ def party_vote():
     guest = PartyStore.touch(room, clean(data.get("guest_id")))
     if not guest:
         return jsonify({"error": "Unknown guest — rejoin the party", "rejoin": True}), 401
+    if not PartyStore.guest_token_ok(room, guest.id, clean(data.get("guest_token"))):
+        return jsonify({"error": "Guest token missing or wrong — rejoin the party", "rejoin": True}), 403
     votes = PartyStore.upvote(room, clean(data.get("video_id")), guest)
     if votes is None:
         return jsonify({"error": "Voting not allowed for your role"}), 403
@@ -311,6 +441,9 @@ def party_approve():
     room = PARTY_STORE.get_room(clean(data.get("code")))
     if not room:
         return jsonify({"error": "Room not found"}), 404
+    denied = _party_host(room, data)
+    if denied:
+        return denied
     entry = PartyStore.approve(room, clean(data.get("video_id")))
     if not entry:
         return jsonify({"error": "Nothing to approve"}), 404
@@ -330,6 +463,9 @@ def party_reject():
     room = PARTY_STORE.get_room(clean(data.get("code")))
     if not room:
         return jsonify({"error": "Room not found"}), 404
+    denied = _party_host(room, data)
+    if denied:
+        return denied
     if not PartyStore.reject(room, clean(data.get("video_id"))):
         return jsonify({"error": "Nothing to reject"}), 404
     return jsonify({"success": True, **room.public_state()})
@@ -341,6 +477,9 @@ def party_set_role():
     room = PARTY_STORE.get_room(clean(data.get("code")))
     if not room:
         return jsonify({"error": "Room not found"}), 404
+    denied = _party_host(room, data)
+    if denied:
+        return denied
     if not PartyStore.set_role(room, clean(data.get("guest_id")), clean(data.get("role"))):
         return jsonify({"error": "Unknown guest or role"}), 404
     return jsonify({"success": True, **room.public_state()})
@@ -352,6 +491,9 @@ def party_kick():
     room = PARTY_STORE.get_room(clean(data.get("code")))
     if not room:
         return jsonify({"error": "Room not found"}), 404
+    denied = _party_host(room, data)
+    if denied:
+        return denied
     if not PartyStore.kick(room, clean(data.get("guest_id"))):
         return jsonify({"error": "Unknown guest"}), 404
     return jsonify({"success": True, **room.public_state()})
@@ -363,6 +505,9 @@ def party_settings():
     room = PARTY_STORE.get_room(clean(data.get("code")))
     if not room:
         return jsonify({"error": "Room not found"}), 404
+    denied = _party_host(room, data)
+    if denied:
+        return denied
     updates = data.get("settings")
     if not isinstance(updates, dict):
         return jsonify({"error": "settings must be an object"}), 400
@@ -377,6 +522,9 @@ def party_mark_played():
     room = PARTY_STORE.get_room(clean(data.get("code")))
     if not room:
         return jsonify({"error": "Room not found"}), 404
+    denied = _party_host(room, data)
+    if denied:
+        return denied
     PartyStore.mark_played(room, clean(data.get("video_id")))
     return jsonify({"success": True, **room.public_state()})
 
@@ -392,6 +540,8 @@ def party_vote_skip():
     guest = PartyStore.touch(room, clean(data.get("guest_id")))
     if not guest:
         return jsonify({"error": "Unknown guest — rejoin the party", "rejoin": True}), 401
+    if not PartyStore.guest_token_ok(room, guest.id, clean(data.get("guest_token"))):
+        return jsonify({"error": "Guest token missing or wrong — rejoin the party", "rejoin": True}), 403
     result = PartyStore.vote_skip(room, guest)
     if result is None:
         return jsonify({"error": "Skip voting is not allowed"}), 403
@@ -428,8 +578,6 @@ def _migrate_out_of_repo():
     legacy = {
         ROOT / "browser.json": DATA_DIR / "browser.json",
         Path(__file__).parent / "browser.json": DATA_DIR / "browser.json",
-        ROOT / "oauth.json": DATA_DIR / "oauth.json",
-        Path(__file__).parent / "oauth.json": DATA_DIR / "oauth.json",
         ROOT / "stats.db": DATA_DIR / "stats.db",
         Path(__file__).parent / "stats.db": DATA_DIR / "stats.db",
         Path(__file__).parent / "settings.json": DATA_DIR / "settings.json",
@@ -457,15 +605,18 @@ def _migrate_out_of_repo():
 
 DATA_DIR = _user_data_dir()
 AUTH_PATH = DATA_DIR / "browser.json"
-AUTH_CANDIDATES = [AUTH_PATH, DATA_DIR / "oauth.json"]
+AUTH_CANDIDATES = [AUTH_PATH]
 STATS_PATH = DATA_DIR / "stats.db"
-OAUTH_CLIENT_PATH = DATA_DIR / "oauth_client.json"
 # Runtime state must be writable in a packaged install and survive updates,
 # so credentials, stats, cache metadata, and audio all live under DATA_DIR.
 LIBRARY_CACHE_PATH = DATA_DIR / "library_cache.json"
 CACHE_DIR = DATA_DIR / "audio_cache"
 CACHE_LIMIT_BYTES = 1024 ** 3  # 1 GB default LRU ceiling
 SETTINGS_PATH = DATA_DIR / "settings.json"
+# Device identity and phone tokens persist here so a restart or a paused
+# session reconnects without asking for another pairing code.
+REMOTE_ACCESS = RemoteAccess(DATA_DIR / "remote_device.json")
+REMOTE_REGISTRY = DeviceRegistry(REMOTE_SITE_URL)
 _migrate_out_of_repo()
 DEFAULT_SETTINGS = {"cache_limit_bytes": CACHE_LIMIT_BYTES, "quality": "high"}
 QUALITY_FORMATS = {
@@ -588,6 +739,40 @@ def cached_audio(video_id):
             continue
     return None
 
+_AUDIO_FILE_CHECKS = {}
+
+
+def _file_is_audio(path):
+    """True when a cached file has no video track, so the phone can save it.
+
+    The desktop cache can hold full videos (Theatre Mode). The answer is cached
+    per file version, because probing costs a subprocess.
+    """
+    try:
+        stamp = path.stat().st_mtime
+    except OSError:
+        return False
+    known = _AUDIO_FILE_CHECKS.get(str(path))
+    if known and known[0] == stamp:
+        return known[1]
+    result = True
+    if path.suffix.lower() in (".mp4", ".mov", ".m4v", ".webm", ".mkv"):
+        try:
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v",
+                 "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+                capture_output=True, text=True, timeout=12,
+            )
+            result = "video" not in (probe.stdout or "")
+        except FileNotFoundError:
+            # No ffprobe: only obvious audio containers can be trusted.
+            result = path.suffix.lower() in (".m4a", ".opus", ".mp3", ".ogg", ".aac")
+        except Exception:
+            result = False
+    _AUDIO_FILE_CHECKS[str(path)] = (stamp, result)
+    return result
+
+
 def evict_cache():
     """LRU eviction: delete oldest (by atime) files until under the size limit."""
     limit = SETTINGS.get("cache_limit_bytes", CACHE_LIMIT_BYTES)
@@ -637,12 +822,13 @@ def download_to_cache(video_id, headers):
             with _cache_semaphore:
                 import yt_dlp
                 options = {
-                    "format": "bestaudio/best",
+                    "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/140/251",
                     "quiet": True, "no_warnings": True, "noplaylist": True,
+                    "js_engine": "node",
                     "outtmpl": str(CACHE_DIR / f"{vid}.%(ext)s"),
-                    # No Cookie header: cookies make some extractions return
-                    # storyboard-only formats and the download fails.
-                    "extractor_args": {"youtube": {"player_client": ["android", "ios"]}},
+                    # No cookies: they make some extractions return
+                    # storyboard-only formats and the download fails. Default
+                    # clients are safer than forcing android/ios.
                 }
                 with yt_dlp.YoutubeDL(options) as downloader:
                     downloader.download([f"https://www.youtube.com/watch?v={vid}"])
@@ -659,13 +845,97 @@ def download_to_cache(video_id, headers):
     threading.Thread(target=worker, daemon=True).start()
 
 
-def db_connection():
+def fetch_audio_file(video_id, timeout=120):
+    """Download audio-only into the cache and return its path (blocking).
+
+    A direct relay from YouTube is throttled to a crawl, so a phone download
+    must get a finished file. The semaphore keeps yt-dlp serialised with the
+    background cache worker.
+    """
+    vid = clean(video_id)
+    with _cache_semaphore:
+        existing = cached_audio(vid)
+        if existing is not None and _file_is_audio(existing):
+            return existing
+        if existing is not None:
+            # An old video file cannot be saved by the phone. Replace it.
+            try:
+                existing.unlink()
+            except OSError:
+                pass
+        try:
+            import yt_dlp
+            options = {
+                "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/140/251",
+                "quiet": True, "no_warnings": True, "noplaylist": True,
+                "js_engine": "node",
+                "socket_timeout": 30,
+                "outtmpl": str(CACHE_DIR / f"{vid}.%(ext)s"),
+            }
+            with yt_dlp.YoutubeDL(options) as downloader:
+                downloader.download([f"https://www.youtube.com/watch?v={vid}"])
+            evict_cache()
+        except Exception as exc:
+            logger.error(
+                "Phone audio download failed",
+                extra={"extra_data": {"video_id": vid, "error": str(exc)}},
+            )
+    return cached_audio(vid)
+
+
+_DB_THREAD_STATE = threading.local()
+
+
+def _open_db_connection():
     connection = sqlite3.connect(STATS_PATH, timeout=15.0)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA synchronous = NORMAL")
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
+
+
+def db_connection():
+    """One SQLite connection per request (or per worker thread).
+
+    A request-scoped connection is closed by close_db_connection() from the
+    Flask teardown hook. Worker threads have no app context; they get one
+    connection of their own, reused by that thread, and closed by
+    close_thread_db_connection() at thread exit where the worker can.
+    """
+    if has_app_context():
+        connection = getattr(g, "_db_connection", None)
+        if connection is None:
+            connection = _open_db_connection()
+            g._db_connection = connection
+        return connection
+    connection = getattr(_DB_THREAD_STATE, "connection", None)
+    if connection is None:
+        connection = _open_db_connection()
+        _DB_THREAD_STATE.connection = connection
+    return connection
+
+
+def close_db_connection(error=None):
+    """Flask teardown: always close the request connection."""
+    connection = g.pop("_db_connection", None)
+    if connection is not None:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+    return None
+
+
+def close_thread_db_connection():
+    """Close the calling thread's cached connection, if it has one."""
+    connection = getattr(_DB_THREAD_STATE, "connection", None)
+    if connection is not None:
+        _DB_THREAD_STATE.connection = None
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
 
 
 def analyze_cached_audio(video_id, file_path=None):
@@ -994,27 +1264,18 @@ def enrich_client_context(client, parsed):
 
 
 def build_yt_client(auth):
-    """Construct the client from a credential file.
+    """Construct the client from the captured browser-session file.
 
-    Two shapes are supported: browser-headers JSON (sanitized in memory so a
-    malformed pasted Authorization never breaks auth) and ytmusicapi OAuth
-    token JSON, which needs the stored OAuth client credentials to refresh.
-    The client's request context is then stamped with the user's real browser
-    footprint so YouTube's personalized shelves align with the listening
-    profile that captured the credentials.
+    The file holds browser-headers JSON, sanitized in memory so a malformed
+    header never breaks auth. The client's request context is then stamped
+    with the user's real browser footprint so YouTube's personalized shelves
+    align with the listening profile that captured the credentials.
     """
     from ytmusicapi import YTMusic
     try:
         parsed = json.loads(auth.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return make_yt(auth)
-    if isinstance(parsed, dict) and "refresh_token" in parsed:
-        credentials = oauth_credentials_from_store()
-        if credentials is None:
-            raise RuntimeError("oauth.json found but no stored OAuth client: re-run the Connect with Google flow")
-        client = YTMusic(str(auth), oauth_credentials=credentials)
-        enrich_client_context(client, parsed)
-        return client
     if isinstance(parsed, dict) and any(key in parsed for key in ("User-Agent", "Cookie", "Authorization")):
         client = YTMusic(sanitize_auth_headers(parsed))
         enrich_client_context(client, parsed)
@@ -1159,19 +1420,53 @@ def search_item(item, forced_kind=None):
         value["duration"] = normalized["duration"]
     return value
 
+SEARCH_CACHE = {}
+SEARCH_CACHE_LOCK = threading.Lock()
+SEARCH_CACHE_TTL = 45
+SEARCH_CACHE_MAX = 64
+SEARCH_SCORES_CACHE = {"at": 0.0, "value": None}
+SEARCH_SCORES_TTL = 60
+
+
+def search_cache_get(key):
+    """Return a recent successful search payload, or None."""
+    with SEARCH_CACHE_LOCK:
+        entry = SEARCH_CACHE.get(key)
+        if entry is None:
+            return None
+        if time.time() - entry[0] > SEARCH_CACHE_TTL:
+            SEARCH_CACHE.pop(key, None)
+            return None
+        return entry[1]
+
+
+def search_cache_put(key, payload):
+    """Remember a successful search payload for a short time."""
+    with SEARCH_CACHE_LOCK:
+        if len(SEARCH_CACHE) >= SEARCH_CACHE_MAX:
+            SEARCH_CACHE.clear()
+        SEARCH_CACHE[key] = (time.time(), payload)
+
+
 def search_preference_scores():
     """Return lightweight listening-frequency scores for search ranking."""
+    cached = SEARCH_SCORES_CACHE["value"]
+    if cached is not None and time.time() - SEARCH_SCORES_CACHE["at"] < SEARCH_SCORES_TTL:
+        return cached
     try:
         with db_connection() as db:
             def grouped(column):
                 rows = db.execute(f"SELECT lower(trim({column})) AS value, COUNT(*) AS plays FROM listens WHERE trim({column}) != '' GROUP BY lower(trim({column}))").fetchall()
                 return {row["value"]: int(row["plays"] or 0) for row in rows}
-            return {
+            scores = {
                 "video": grouped("video_id"),
                 "title": grouped("title"),
                 "artist": grouped("artist"),
                 "album": grouped("album"),
             }
+        SEARCH_SCORES_CACHE["value"] = scores
+        SEARCH_SCORES_CACHE["at"] = time.time()
+        return scores
     except sqlite3.Error:
         return {"video": {}, "title": {}, "artist": {}, "album": {}}
 
@@ -1202,6 +1497,10 @@ def search():
     filter_name = allowed.get(clean(request.args.get("filter")).lower())
     if not query:
         return jsonify({"query": "", "results": []})
+    cache_key = (query.lower(), filter_name or "")
+    cached = search_cache_get(cache_key)
+    if cached is not None:
+        return jsonify(cached)
     try:
         if filter_name:
             raw_results = client.search(query, filter=filter_name)
@@ -1238,11 +1537,13 @@ def search():
             enumerate(items),
             key=lambda pair: (-search_preference_score(pair[1], scores), pair[0]),
         )]
-        return jsonify({"query": query, "results": items,
-                        "songs": [item for item in items if item["type"] == "song"],
-                        "artists": [item for item in items if item["type"] == "artist"],
-                        "albums": [item for item in items if item["type"] == "album"],
-                        "playlists": [item for item in items if item["type"] == "playlist"]})
+        payload = {"query": query, "results": items,
+                   "songs": [item for item in items if item["type"] == "song"],
+                   "artists": [item for item in items if item["type"] == "artist"],
+                   "albums": [item for item in items if item["type"] == "album"],
+                   "playlists": [item for item in items if item["type"] == "playlist"]}
+        search_cache_put(cache_key, payload)
+        return jsonify(payload)
     except Exception as exc:
         traceback.print_exc()
         print(f"Search failed for query={query!r}: {exc}", flush=True)
@@ -1515,85 +1816,6 @@ def is_auth_failure(exc):
     return any(marker in message for marker in markers)
 
 
-def oauth_credentials_from_store():
-    """Load OAuth client credentials (id/secret) saved by the device flow."""
-    try:
-        data = json.loads(OAUTH_CLIENT_PATH.read_text(encoding="utf-8"))
-        client_id, client_secret = data.get("client_id"), data.get("client_secret")
-        if client_id and client_secret:
-            from ytmusicapi.auth.oauth.credentials import OAuthCredentials
-            return OAuthCredentials(client_id, client_secret)
-    except (OSError, json.JSONDecodeError, ImportError):
-        pass
-    return None
-
-
-OAUTH_PENDING = {"code": None, "credentials": None}
-
-
-@app.post("/api/auth/oauth/init")
-def oauth_init():
-    """Start the Google device flow: return the verification URL  + user code."""
-    global yt, AUTHENTICATED, STARTUP_ERROR, _yt_source
-    body = request.get_json(silent=True) or {}
-    client_id = clean(body.get("client_id"))
-    client_secret = clean(body.get("client_secret"))
-    if not client_id or not client_secret:
-        return jsonify({"error": "Both client_id and client_secret are required (Google Cloud Console, YouTube Data API v3)."}), 400
-    try:
-        from ytmusicapi.auth.oauth.credentials import OAuthCredentials
-        credentials = OAuthCredentials(client_id, client_secret)
-        code = credentials.get_code()
-    except Exception as exc:
-        message = str(exc)
-        if "invalid_client" in message or "BadOAuthClient" in type(exc).__name__:
-            return jsonify({"error": "Google rejected this client id/secret. Check the OAuth client type ('TVs and Limited Input devices') and that the YouTube Data API v3 is enabled."}), 400
-        return api_error(exc, 502)
-    OAUTH_PENDING["code"] = code
-    OAUTH_PENDING["credentials"] = credentials
-    return jsonify({"verification_url": code.get("verification_url"), "user_code": code.get("user_code"),
-                    "expires_in": code.get("expires_in"), "interval": code.get("interval", 5)})
-
-
-@app.post("/api/auth/oauth/complete")
-def oauth_complete():
-    """Exchange the approved device code for a token and activate the session.
-
-    oauth.json lives OUTSIDE the repo in DATA_DIR and stores a refreshing
-    token, so the session survives refreshes without re-pasting cookies.
-    """
-    global yt, AUTHENTICATED, STARTUP_ERROR, _yt_source
-    if not OAUTH_PENDING.get("code") or not OAUTH_PENDING.get("credentials"):
-        return jsonify({"error": "No device flow in progress — click Start first."}), 400
-    code, credentials = OAUTH_PENDING["code"], OAUTH_PENDING["credentials"]
-    try:
-        raw = credentials.token_from_code(code["device_code"])
-    except Exception as exc:
-        message = str(exc)
-        if "authorization_pending" in message or "expired_token" in message or "slow_down" in message:
-            return jsonify({"error": "Google has not approved the code yet (or it expired) — approve at the link, then try again."}), 400
-        return api_error(exc, 502)
-    refresh_expires = raw.get("refresh_token_expires_in", raw.get("expires_in", 86400))
-    try:
-        from ytmusicapi.auth.oauth.token import RefreshingToken as _RT
-        refreshing = _RT(credentials=credentials, access_token=raw["access_token"], refresh_token=raw["refresh_token"],
-                         scope=raw.get("scope", ""), token_type=raw.get("token_type", "Bearer"),
-                         expires_in=refresh_expires)
-        refreshing.update(raw)
-        refreshing.local_cache = DATA_DIR / "oauth.json"
-        refreshing.store_token()
-        # Persist the client id/secret alongside so future restarts can refresh.
-        OAUTH_CLIENT_PATH.write_text(json.dumps({"client_id": credentials.client_id, "client_secret": credentials.client_secret}), encoding="utf-8")
-        yt = build_yt_client(DATA_DIR / "oauth.json")
-        _yt_source = None
-        AUTHENTICATED, STARTUP_ERROR = True, None
-        OAUTH_PENDING["code"] = None
-        OAUTH_PENDING["credentials"] = None
-        return jsonify({"ok": True, "authenticated": True})
-    except Exception as exc:
-        return api_error(exc, 400)
-
-
 def load_library_cache(key):
     """Return the last successful payload for a library endpoint, or None."""
     try:
@@ -1722,6 +1944,13 @@ def mobile_icon_svg():
                                mimetype="image/svg+xml")
 
 
+@app.get("/jsQR.js")
+def mobile_qr_decoder():
+    """QR decoder for the phone's in-app pairing scanner."""
+    return send_from_directory(str(Path(__file__).parent / "static"), "jsQR.js",
+                               mimetype="application/javascript")
+
+
 @app.get("/mobile-icon.png")
 def mobile_icon_png():
     return send_from_directory(str(ROOT / "public" / "icons"), "icon-192.png",
@@ -1736,6 +1965,40 @@ def remote_state():
         return jsonify({**REMOTE_STATE, "pending_commands": list(REMOTE_COMMANDS)})
 
 
+@app.get("/api/remote/wait")
+def remote_wait():
+    """Hold the call until a command arrives, so a quiet window reacts at once.
+
+    A browser slows its timers in a minimized window to a crawl, so a poll can
+    take a minute. A waiting request still completes, so the player learns
+    about a tap on the phone at once.
+    """
+    since_arg, after_arg = request.args.get("since"), request.args.get("after")
+    try:
+        since = int(since_arg) if since_arg not in (None, "") else None
+    except (TypeError, ValueError):
+        since = None
+    try:
+        after = float(after_arg) if after_arg not in (None, "") else None
+    except (TypeError, ValueError):
+        after = None
+    try:
+        hold = float(request.args.get("timeout", 8))
+    except (TypeError, ValueError):
+        hold = 8.0
+    deadline = time.time() + min(20.0, max(1.0, hold))
+    while True:
+        with REMOTE_LOCK:
+            prune_remote_commands()
+            fresh = [item for item in REMOTE_COMMANDS
+                     if since is not None and item["id"] > since]
+            # A phone that asks with ?after= gets every playback update at once.
+            moved = after is not None and REMOTE_STATE["updated_at"] > after
+            if fresh or moved or time.time() >= deadline:
+                return jsonify({**REMOTE_STATE, "pending_commands": fresh})
+        time.sleep(0.2)
+
+
 @app.post("/api/remote/state")
 def publish_remote_state():
     """Publish source-of-truth playback state from the desktop frontend."""
@@ -1748,6 +2011,23 @@ def publish_remote_state():
                 REMOTE_STATE[key] = data[key]
         if "repeat" in data and data["repeat"] in ("off", "all", "one"):
             REMOTE_STATE["repeat"] = data["repeat"]
+        if "crossfade" in data and isinstance(data["crossfade"], bool):
+            REMOTE_STATE["crossfade"] = data["crossfade"]
+        if "crossfade_seconds" in data:
+            try:
+                value = float(data["crossfade_seconds"])
+                if math.isfinite(value):
+                    REMOTE_STATE["crossfade_seconds"] = max(0.0, min(30.0, value))
+            except (TypeError, ValueError):
+                pass
+        def track_key(item):
+            item = item if isinstance(item, dict) else {}
+            return item.get("videoId") or item.get("id")
+
+        stored_track = REMOTE_STATE.get("current_track") or {}
+        # No track in this report means "same song as before".
+        same_track = (not ("current_track" in data)) or track_key(data.get("current_track")) == track_key(stored_track)
+        previous_time = float(REMOTE_STATE.get("current_time") or 0)
         for key in ("current_time", "duration", "volume"):
             if key in data:
                 try:
@@ -1756,6 +2036,11 @@ def publish_remote_state():
                         continue
                     if key == "volume": value = max(0.0, min(1.0, value))
                     if key != "volume": value = max(0.0, value)
+                    # The player clears its clock for a moment while it swaps the
+                    # sound. Do not pass that zero on, or the phone jumps to 0:00.
+                    if key == "current_time" and value < 1 and same_track and previous_time > 3 \
+                            and REMOTE_STATE.get("is_playing"):
+                        continue
                     REMOTE_STATE[key] = value
                 except (TypeError, ValueError):
                     pass
@@ -1790,6 +2075,10 @@ def remote_command():
                 payload = min(payload, REMOTE_STATE["duration"])
         except (TypeError, ValueError):
             return jsonify({"error": "Seek position must be a finite number"}), 400
+    elif action == "set_playing":
+        # An absolute order: the lock screen says play or pause, never "flip".
+        if not isinstance(payload, bool):
+            return jsonify({"error": "Play state must be true or false"}), 400
     elif action == "set_volume":
         try:
             payload = float(payload)
@@ -1813,6 +2102,22 @@ def remote_command():
             return jsonify({"error": "Track canonicalId is invalid"}), 400
         if not video_id and not (valid_video_id(track_id) or valid_canonical_id(track_id)):
             return jsonify({"error": "Track is missing a valid id"}), 400
+    elif action == "queue_remove":
+        if not isinstance(payload, str) or not payload.strip():
+            return jsonify({"error": "Queue removal needs a track id"}), 400
+        payload = payload.strip()[:64]
+    elif action == "queue_move":
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Queue move must be an object"}), 400
+        try:
+            source, target = int(payload.get("from")), int(payload.get("to"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Queue move needs two positions"}), 400
+        if source < 0 or target < 0:
+            return jsonify({"error": "Queue positions must not be negative"}), 400
+        payload = {"from": source, "to": target}
+    elif action == "queue_clear":
+        payload = None
     with REMOTE_LOCK:
         prune_remote_commands()
         REMOTE_COMMAND_ID += 1
@@ -1823,12 +2128,28 @@ def remote_command():
         # Optimistic values make the phone feel immediate; the desktop's next
         # state publication remains authoritative and corrects any divergence.
         if action == "toggle_play": REMOTE_STATE["is_playing"] = not REMOTE_STATE["is_playing"]
+        elif action == "set_playing": REMOTE_STATE["is_playing"] = payload
         elif action == "seek": REMOTE_STATE["current_time"] = payload
         elif action == "set_volume": REMOTE_STATE["volume"] = payload
+        # Shuffle and repeat flip at once so the phone's button never bounces back.
+        elif action == "toggle_shuffle": REMOTE_STATE["shuffle"] = not REMOTE_STATE["shuffle"]
+        elif action == "toggle_repeat":
+            REMOTE_STATE["repeat"] = {"off": "all", "all": "one", "one": "off"}.get(REMOTE_STATE["repeat"], "off")
         elif action == "play_track":
             REMOTE_STATE["current_track"] = payload
             REMOTE_STATE["current_time"] = 0.0
             REMOTE_STATE["is_playing"] = True
+        elif action == "queue_remove":
+            REMOTE_STATE["queue"] = [item for item in REMOTE_STATE["queue"]
+                                     if (item.get("videoId") or item.get("id")) != payload]
+        elif action == "queue_move":
+            items = list(REMOTE_STATE["queue"])
+            source, target = payload["from"], payload["to"]
+            if 0 <= source < len(items) and 0 <= target < len(items) and source != target:
+                items.insert(target, items.pop(source))
+                REMOTE_STATE["queue"] = items
+        elif action == "queue_clear":
+            REMOTE_STATE["queue"] = []
         REMOTE_STATE["updated_at"] = time.time()
         return jsonify({"success": True, "command_id": REMOTE_COMMAND_ID,
                         "state": {**REMOTE_STATE, "pending_commands": list(REMOTE_COMMANDS)}}), 202
@@ -1853,6 +2174,151 @@ def acknowledge_remote_commands():
         return jsonify({"success": True, "remaining": len(REMOTE_COMMANDS)})
 
 
+def _remote_link(code):
+    """One-tap link into the published app.
+
+    Carries both the code and the desktop's current tunnel address, so a phone
+    can pair directly and does not depend on the registry being fresh.
+    """
+    if not code:
+        return None
+    link = f"{REMOTE_SITE_URL}/#c={code}"
+    public_url = TUNNEL_MANAGER.public_url
+    if public_url:
+        link += f"&u={urllib.parse.quote(public_url, safe='')}"
+    return link
+
+
+def _registry_describe():
+    status = REMOTE_ACCESS.status()
+    # The code stays valid until a new one is generated, so publish it for as
+    # long as the registry allows. The loop refreshes it every 25 seconds.
+    return {"url": TUNNEL_MANAGER.public_url, "code": status.get("code"),
+            "ttl": 30 * 24 * 60 * 60}
+
+
+def _registry_address_changed():
+    """Keep the published address in step with the tunnel.
+
+    A restarted tunnel gets a new address; a dead one must stop being handed
+    to phones, or they keep opening a link that cannot answer.
+    """
+    if TUNNEL_MANAGER.public_url:
+        REMOTE_REGISTRY.touch()
+    else:
+        REMOTE_REGISTRY.forget_address()
+
+
+def _start_registry():
+    """Publish this desktop's current address while phone control is on."""
+    TUNNEL_MANAGER.set_on_change(_registry_address_changed)
+    if REMOTE_REGISTRY.available:
+        REMOTE_REGISTRY.start(REMOTE_ACCESS.device_id, REMOTE_ACCESS.secret, _registry_describe)
+
+
+@app.get("/api/remote/access")
+@local_only
+def remote_access_status():
+    """Phone-control state for the desktop settings panel."""
+    status = REMOTE_ACCESS.status()
+    return jsonify({**status, "url": TUNNEL_MANAGER.public_url,
+                    "link": _remote_link(status.get("code")), "site": REMOTE_SITE_URL,
+                    "provider": TUNNEL_MANAGER.provider,
+                    "registry": REMOTE_REGISTRY.active,
+                    "error": TUNNEL_MANAGER.error or REMOTE_REGISTRY.error})
+
+
+@app.post("/api/remote/access/start")
+@local_only
+def remote_access_start():
+    """Open the public link and a fresh pairing code.
+
+    Nothing is internet-reachable until this runs. Paired phones keep their
+    tokens across pauses and restarts, so this normally reconnects them
+    without another code.
+    """
+    started = TUNNEL_MANAGER.start()
+    code = REMOTE_ACCESS.open()
+    _start_registry()
+    return jsonify({"ok": True, "code": code, "url": TUNNEL_MANAGER.public_url,
+                    "link": _remote_link(code), "site": REMOTE_SITE_URL,
+                    "provider": TUNNEL_MANAGER.provider,
+                    "registry": REMOTE_REGISTRY.active,
+                    "error": None if started else TUNNEL_MANAGER.error,
+                    **REMOTE_ACCESS.status()})
+
+
+@app.post("/api/remote/access/code")
+@local_only
+def remote_access_new_code():
+    code = REMOTE_ACCESS.new_code()
+    if not code:
+        return jsonify({"error": "Phone control is off"}), 409
+    REMOTE_REGISTRY.touch()
+    return jsonify({"ok": True, "code": code, "link": _remote_link(code),
+                    **REMOTE_ACCESS.status()})
+
+
+@app.post("/api/remote/access/pause")
+@local_only
+def remote_access_pause():
+    """Close the public link but keep phones paired for the next session."""
+    REMOTE_ACCESS.pause()
+    REMOTE_REGISTRY.stop()
+    TUNNEL_MANAGER.stop()
+    return jsonify({"ok": True, "enabled": False, "url": None,
+                    "devices": REMOTE_ACCESS.status()["devices"]})
+
+
+@app.post("/api/remote/access/lock")
+@local_only
+def remote_access_lock():
+    """Close the public link and unpair every phone."""
+    REMOTE_ACCESS.lock()
+    REMOTE_REGISTRY.stop()
+    TUNNEL_MANAGER.stop()
+    return jsonify({"ok": True, "enabled": False, "url": None, "devices": 0})
+
+
+@app.post("/api/remote/pair")
+@rate_limit("remote-pair", 30, 60)
+def remote_pair():
+    """Exchange the displayed numeric code for a scoped device token.
+
+    The device id and secret travel back too: the published app uses them to
+    find this desktop's new tunnel address on later opens, so the phone only
+    ever needs a code once.
+    """
+    body = request.get_json(silent=True) or {}
+    if not REMOTE_ACCESS.enabled:
+        return jsonify({"error": "Phone control is off on the player", "pair": True,
+                        "disabled": True}), 403
+    token = REMOTE_ACCESS.pair(body.get("code"))
+    if not token:
+        return jsonify({"error": "That code is wrong. Press New code on the player.",
+                        "pair": True}), 403
+    return jsonify({"ok": True, "token": token,
+                    "device_id": REMOTE_ACCESS.device_id,
+                    "device_secret": REMOTE_ACCESS.secret})
+
+
+@app.post("/api/remote/resume")
+@rate_limit("remote-resume", 20, 60)
+def remote_resume():
+    """Re-issue a device token from the stored identity, with no code.
+
+    A phone keeps its device id and secret from the first pairing, so closing
+    the app, restarting the desktop or moving to a new tunnel address all
+    reconnect silently. The secret is checked in constant time.
+    """
+    body = request.get_json(silent=True) or {}
+    token = REMOTE_ACCESS.resume(body.get("device_id"),
+                                 body.get("device_secret") or body.get("secret"))
+    if not token:
+        return jsonify({"error": "This phone must pair again", "pair": True}), 403
+    return jsonify({"ok": True, "token": token})
+
+
 @app.get("/api/health")
 def health():
     session = session_state()
@@ -1865,8 +2331,48 @@ def health():
                     "session": session})
 
 
+UPDATE_NONCE_TTL = 120
+UPDATE_NONCES = {}
+UPDATE_NONCE_LOCK = threading.Lock()
+
+
+def _issue_update_nonce():
+    """Mint a single-use nonce the UI sends back with the update request."""
+    nonce = secrets.token_urlsafe(24)
+    now = time.time()
+    with UPDATE_NONCE_LOCK:
+        for key in [key for key, expiry in UPDATE_NONCES.items() if expiry < now]:
+            UPDATE_NONCES.pop(key, None)
+        UPDATE_NONCES[nonce] = now + UPDATE_NONCE_TTL
+    return nonce
+
+
+def _consume_update_nonce(nonce):
+    """True when the nonce exists, matches and is still fresh."""
+    nonce = str(nonce or '')
+    if not nonce:
+        return False
+    now = time.time()
+    with UPDATE_NONCE_LOCK:
+        expiry = UPDATE_NONCES.pop(nonce, None)
+    return bool(expiry and expiry >= now)
+
+
+@app.post("/api/system/update/nonce")
+@local_only
+def system_update_nonce():
+    """Issue one update nonce to the local shell."""
+    return jsonify({"nonce": _issue_update_nonce(), "expires_in": UPDATE_NONCE_TTL})
+
+
 @app.post("/api/system/update")
+@local_only
 def trigger_system_update():
+    """Local shell only, and only with a nonce the UI just asked for."""
+    if not _consume_update_nonce(request.headers.get("X-Update-Nonce")):
+        return jsonify({"success": False, "code": "bad_nonce",
+                        "message": "Refresh the app and try the update again."}), 403
+
     """Fetch and fast-forward a source checkout, returning real update state.
 
     Packaged builds normally use Tauri's signed updater. This bridge is for
@@ -1956,11 +2462,10 @@ def auth_logout():
     request handling never touch the credential file.
     """
     global yt, AUTHENTICATED, STARTUP_ERROR, _yt_source
-    for path in (AUTH_PATH, DATA_DIR / "oauth.json"):
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    try:
+        AUTH_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
     yt = None
     AUTHENTICATED = False
     STARTUP_ERROR = None
@@ -2019,74 +2524,21 @@ def clear_cache():
     return jsonify({"ok": True, "cleared": cleared, "cache": cache_info()})
 
 
-def parse_headers_text(raw):
-    """Parse pasted raw request headers ("Key: Value" lines, optionally from a
-    copied cURL command) into a plain headers dict. ytmusicapi 1.12 moved setup()
-    to module scope and no longer exposes YTMusic.setup(), so raw text is parsed
-    here instead of delegating to the old helper.
-    """
-    headers = {}
-    for line in (raw or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        lowered = line.lower()
-        if lowered.startswith("curl ") or "-h " in lowered:
-            # cURL output: pull every -H 'Key: Value' token and skip the rest.
-            for match in re.finditer(r"-H\s+['\"]([^'\"]+)['\"]", line):
-                header = match.group(1)
-                if ":" in header:
-                    key, _, value = header.partition(":")
-                    headers[key.strip()] = value.strip()
-            continue
-        if lowered.startswith(("-a ", "-x ")):
-            continue
-        if ":" not in line:
-            continue
-        key, _, value = line.partition(":")
-        key = key.strip().strip("'\"")
-        if key:
-            headers[key] = value.strip().strip("'\"")
-    return headers
+def _activate_auth_payload(parsed):
+    """Prove a parsed credential payload works, then make it the live session.
 
-
-@app.post("/api/auth/setup")
-@local_only
-def auth_setup():
-    """Validate and atomically persist pasted ytmusicapi credentials.
-
-    Accepts either browser.json JSON or raw copied request headers (plain
-    "Key: Value" lines or cURL output). The payload is parsed, sanitized, and
-    proven with a live authenticated call BEFORE it replaces the stored
-    credential, then the running singleton client is re-initialized from the
-    newly saved file so no backend restart is needed.
+    The credential is validated with a real authenticated call BEFORE it
+    replaces the stored file, so a rejected capture can never knock out a
+    working session. On success the singleton client is rebuilt from the new
+    file, so no backend restart is needed.
     """
     global yt, AUTHENTICATED, STARTUP_ERROR, _yt_source
-    body = request.get_json(silent=True) or {}
-    raw = body.get("auth") or body.get("headers") or body.get("config")
-    if not isinstance(raw, str) or not raw.strip():
-        return api_error(ValueError("Paste the contents of browser.json or raw request headers."), 400)
-
-    parsed = None
-    try:
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("Authentication JSON must be an object.")
-    except json.JSONDecodeError:
-        parsed = parse_headers_text(raw)
-        if not parsed:
-            return api_error(ValueError("Could not parse authentication data: paste browser.json JSON or raw request headers (Key: Value lines)."), 400)
-        if not any(key.lower() in ("cookie", "authorization") for key in parsed):
-            return api_error(ValueError("Parsed headers are missing a Cookie or Authorization header."), 400)
-
+    # get_library_playlists() returns [] silently for a lapsed session, so probe
+    # get_liked_songs() instead — it raises exactly when the session is dead
+    # (same check /api/health uses), preventing a false "success".
+    from ytmusicapi import YTMusic
     temp_name = None
     try:
-        # Prove the credential works before touching the stored file: build a
-        # candidate from the sanitized payload and hit the account directly.
-        # get_library_playlists() returns [] silently for a lapsed session, so
-        # probe get_liked_songs() instead — it raises exactly when the session
-        # is dead (same check /api/health uses), preventing false "success".
-        from ytmusicapi import YTMusic
         candidate = YTMusic(sanitize_auth_headers(dict(parsed)))
         liked = candidate.get_liked_songs(limit=1)
         if not isinstance(liked, dict) or "tracks" not in liked:
@@ -2099,88 +2551,497 @@ def auth_setup():
         yt = build_yt_client(AUTH_PATH)
         _yt_source = None  # force get_yt() to re-derive from the replaced file
         AUTHENTICATED, STARTUP_ERROR = True, None
-        return jsonify({"ok": True, "authenticated": True})
-    except Exception as exc:
+    except Exception:
         if temp_name:
             try: os.unlink(temp_name)
             except OSError: pass
-        return api_error(exc, 400)
+        raise
+
+
+def _account_payload():
+    """Best-effort name/handle/photo for the live session."""
+    try:
+        client = get_yt()
+        info = (client.get_account_info() if client else None) or {}
+        return {"name": clean(info.get("accountName")),
+                "handle": clean(info.get("channelHandle")),
+                "photo": clean(info.get("accountPhotoUrl"))}
+    except Exception:
+        return {"name": "", "handle": "", "photo": ""}
+
+
+CHROME_PROFILE = DATA_DIR / "chrome-profile"
+
+
+def _chrome_activate(headers):
+    """Persist a captured session and hand the account back to the UI."""
+    _activate_auth_payload(headers)
+    return _account_payload()
+
+
+@app.post("/api/auth/chrome/start")
+@local_only
+def chrome_login_start():
+    """The single sign-in button: open Chrome and capture the session itself.
+
+    Chrome seals its cookie store against other programs, so the app opens
+    Chrome on a profile of its own and reads the cookies over that browser's
+    own DevTools endpoint once an account is signed in. Nothing is copied or
+    pasted, and the profile keeps the sign-in for every later connect.
+    """
+    try:
+        return jsonify(chrome_login.start(CHROME_PROFILE, _chrome_activate))
+    except chrome_login.ChromeUnavailable as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Could not start the Chrome sign-in: {exc}"}), 500
+
+
+@app.get("/api/auth/chrome/status")
+@local_only
+def chrome_login_status():
+    return jsonify(chrome_login.status())
+
+
+@app.post("/api/auth/chrome/cancel")
+@local_only
+def chrome_login_cancel():
+    return jsonify(chrome_login.cancel())
+
+
+@app.post("/api/auth/chrome/switch")
+@local_only
+def chrome_login_switch():
+    """Sign out of the app's Chrome profile, then open a fresh sign-in.
+
+    The profile remembering its account is what makes later connects one
+    click, and also why it always offers the first account used. Erasing the
+    profile's saved login and starting the flow again lets Google ask which
+    account to use.
+    """
+    try:
+        return jsonify(chrome_login.switch_account(CHROME_PROFILE, _chrome_activate))
+    except chrome_login.ChromeUnavailable as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Could not switch accounts: {exc}"}), 500
+
+
+
+# --- Verified lyric sourcing ------------------------------------------------
+
+LYRIC_CACHE = {}
+LYRIC_CACHE_LOCK = threading.Lock()
+LYRIC_CACHE_LIMIT = 240
+
+# Cover/karaoke farms and novelty edits rank beside the real recording; their
+# words and timings belong to another performance entirely.
+_LYRIC_NOISE = (
+    "karaoke", "made famous", "in the style of", "tribute", "cover band",
+    "8-bit", "8 bit", "nightcore", "sped up", "slowed + reverb", "backing track",
+)
+_LYRIC_CREDIT_RE = re.compile(
+    r"^\s*(?:作词|作曲|编曲|制作人|混音|母带|录音|监制|词|曲|arranger|composer|lyricist|"
+    r"producer|written by|mixed by|mastered by)\s*[:：]",
+    re.IGNORECASE,
+)
+
+
+def normalize_lyric_text(value):
+    """Reduce a title/artist to comparable words: no credits, brackets or punctuation."""
+    text = clean(value).lower()
+    text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)
+    text = re.sub(
+        r"\b(?:feat|ft|featuring|with|remaster(?:ed)?|deluxe|radio edit|explicit|clean|mono|"
+        r"stereo|official|music video|video|audio|lyrics?|visuali[sz]er|hd|hq|4k)\b",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"[^\w]+", " ", text, flags=re.UNICODE)
+    return " ".join(text.replace("_", " ").split())
+
+
+def lyric_similarity(left, right):
+    """0..1 similarity that ignores punctuation, credits and feature lists."""
+    first, second = normalize_lyric_text(left), normalize_lyric_text(right)
+    if not first or not second:
+        return 0.0
+    if first == second:
+        return 1.0
+    try:
+        from rapidfuzz import fuzz
+        return fuzz.token_set_ratio(first, second) / 100.0
+    except Exception:
+        return difflib.SequenceMatcher(None, first, second).ratio()
+
+
+def lyric_aliases(value):
+    """Comparable variants of an upload name, including "Artist - Title" halves."""
+    text = clean(value)
+    parts = [part.strip() for part in re.split(r"\s+[-–—]\s+", text) if part.strip()]
+    aliases = [text]
+    if len(parts) > 1:
+        aliases.append(parts[-1])
+        aliases.append(" - ".join(parts[1:]))
+    return [alias for alias in aliases if alias]
+
+
+def lyric_best_similarity(left, right):
+    return max(
+        (lyric_similarity(a, b) for a in lyric_aliases(left) for b in lyric_aliases(right)),
+        default=0.0,
+    )
+
+
+def rank_lyric_records(records, title, artist, seconds):
+    """Keep only records that are really this song, best match first.
+
+    The length check is what stops a lyrics lookup from silently timing the
+    album cut against a shortened single, a live take or a remixed edit: those
+    differ by seconds, so the closest recording always outranks the rest.
+    """
+    ranked = []
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        record_title = record.get("title") or ""
+        record_artist = record.get("artist") or ""
+        title_score = lyric_best_similarity(title, record_title)
+        if title_score < 0.82:
+            continue
+        artist_score = 0.0
+        if artist and record_artist:
+            artist_score = lyric_best_similarity(artist, record_artist)
+            if artist_score < 0.7:
+                continue
+        blob = f"{record_title} {record_artist}".lower()
+        if any(marker in blob for marker in _LYRIC_NOISE):
+            continue
+        duration = record.get("duration")
+        delta = None
+        if seconds and duration:
+            try:
+                delta = float(seconds) - float(duration)
+            except (TypeError, ValueError):
+                delta = None
+            if delta is not None:
+                # Far shorter than the upload is another edit; a long upload can
+                # simply prepend a music-video intro, which the client realigns.
+                if delta < -25 or delta > 240:
+                    continue
+        score = title_score * 4 + artist_score * 2 + (1.5 if record.get("synced") else 0)
+        if delta is not None:
+            score -= min(abs(delta), 180) / 20.0
+        elif seconds and not duration:
+            # A record without a length cannot be confirmed as this edit, so it
+            # never outranks one that matches the upload's runtime.
+            score -= 1.2
+        ranked.append(dict(record, score=round(score, 3), duration_delta=delta))
+    ranked.sort(key=lambda item: item["score"], reverse=True)
+    return ranked
+
+
+def fetch_lrclib_records(title, artist, timeout=6):
+    """Ask LRCLIB for every plausible record of this song in one search pass."""
+    title = clean(title)
+    artist = clean(artist)
+    if not title:
+        return []
+    queries = []
+    if artist:
+        queries.append({"track_name": title, "artist_name": artist})
+        queries.append({"q": f"{artist} {title}"})
+    else:
+        queries.append({"q": title})
+    records, seen = [], set()
+    for query in queries:
+        try:
+            url = "https://lrclib.net/api/search?" + urllib.parse.urlencode(query)
+            request = urllib.request.Request(url, headers={"User-Agent": "myriddim/1.0"})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except Exception:
+            continue
+        for entry in payload if isinstance(payload, list) else []:
+            if not isinstance(entry, dict) or not entry.get("trackName"):
+                continue
+            key = (entry.get("trackName"), entry.get("artistName"),
+                   entry.get("duration"), entry.get("albumName"))
+            if key in seen:
+                continue
+            seen.add(key)
+            records.append({
+                "title": clean(entry.get("trackName")),
+                "artist": clean(entry.get("artistName")),
+                "album": clean(entry.get("albumName")),
+                "duration": entry.get("duration"),
+                "instrumental": bool(entry.get("instrumental")),
+                "synced": entry.get("syncedLyrics") or "",
+                "plain": entry.get("plainLyrics") or "",
+                "source": "lrclib",
+            })
+    return records
+
+
+def fetch_lrclib_exact(title, artist, seconds, timeout=6):
+    """Single-record LRCLIB lookup used when the search index comes back empty."""
+    if not title:
+        return None
+    query = {"track_name": clean(title)}
+    if artist:
+        query["artist_name"] = clean(artist)
+    if seconds:
+        query["duration"] = int(round(seconds))
+    try:
+        url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(query)
+        request = urllib.request.Request(url, headers={"User-Agent": "myriddim/1.0"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            entry = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(entry, dict) or not entry.get("trackName"):
+        return None
+    return {
+        "title": clean(entry.get("trackName")),
+        "artist": clean(entry.get("artistName")),
+        "album": clean(entry.get("albumName")),
+        "duration": entry.get("duration"),
+        "instrumental": bool(entry.get("instrumental")),
+        "synced": entry.get("syncedLyrics") or "",
+        "plain": entry.get("plainLyrics") or "",
+        "source": "lrclib",
+    }
+
+
+def fetch_netease_records(title, artist, timeout=4):
+    """NetEase search results, used when LRCLIB has no verified record.
+
+    The public ``/api/search/get/web`` endpoint now answers with an encrypted
+    blob, so the cloud search shape is the one that actually returns songs.
+    """
+    title = clean(title)
+    artist = clean(artist)
+    if not title:
+        return []
+    query = f"{artist} {title}".strip()
+    try:
+        url = "https://music.163.com/api/cloudsearch/pc?" + urllib.parse.urlencode(
+            {"s": query, "type": 1, "limit": 8, "offset": 0}
+        )
+        request = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://music.163.com/",
+            "Cookie": "appver=2.0.2",
+        })
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:
+        return []
+    songs = ((payload.get("result") or {}).get("songs") or []) if isinstance(payload, dict) else []
+    records = []
+    for song in songs[:6]:
+        if not isinstance(song, dict) or not song.get("id"):
+            continue
+        artists = song.get("ar") or song.get("artists") or []
+        names = [clean(a.get("name")) for a in artists if isinstance(a, dict) and a.get("name")]
+        raw_duration = song.get("dt") or song.get("duration")
+        try:
+            seconds = round(float(raw_duration) / 1000.0, 2) if raw_duration else None
+        except (TypeError, ValueError):
+            seconds = None
+        records.append({
+            "id": song.get("id"),
+            "title": clean(song.get("name")),
+            "artist": ", ".join(names),
+            "album": clean((song.get("al") or {}).get("name") if isinstance(song.get("al"), dict) else ""),
+            "duration": seconds,
+            "instrumental": False,
+            "synced": "",
+            "plain": "",
+            "source": "netease",
+        })
+    return records
+
+
+def load_netease_lyrics(record, timeout=4):
+    """Fetch one NetEase record's LRC body, or an empty string."""
+    song_id = (record or {}).get("id")
+    if not song_id:
+        return ""
+    try:
+        url = "https://music.163.com/api/song/lyric?" + urllib.parse.urlencode(
+            {"id": song_id, "lv": 1, "kv": 1, "tv": -1, "yv": 1}
+        )
+        request = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://music.163.com/",
+            "Cookie": "appver=2.0.2",
+        })
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return str((payload.get("lrc") or {}).get("lyric") or "").strip()
+
+
+def strip_lyric_timestamps(lrc_text):
+    """Plain words from an LRC body, minus credit lines."""
+    lines = []
+    for raw in str(lrc_text or "").splitlines():
+        body = re.sub(r"\[(?:\d+:)?\d+(?:\.\d+)?\]", "", raw).strip()
+        if body and not _LYRIC_CREDIT_RE.match(body):
+            lines.append(body)
+    return "\n".join(lines)
+
+
+def lyric_cache_get(key):
+    with LYRIC_CACHE_LOCK:
+        return LYRIC_CACHE.get(key)
+
+
+def lyric_cache_put(key, payload):
+    if not key or not payload:
+        return
+    with LYRIC_CACHE_LOCK:
+        if len(LYRIC_CACHE) >= LYRIC_CACHE_LIMIT:
+            for stale in list(LYRIC_CACHE)[: LYRIC_CACHE_LIMIT // 3]:
+                LYRIC_CACHE.pop(stale, None)
+        LYRIC_CACHE[key] = payload
+
+
+def with_media_delta(payload, media_seconds):
+    """Annotate a payload with how much longer the upload is than the record.
+
+    A positive delta is the player's cue to resolve a beat intro and shift the
+    lyric clock; the record's own timestamps are never rewritten.
+    """
+    if not isinstance(payload, dict) or not media_seconds or not payload.get("duration"):
+        return payload
+    try:
+        delta = round(float(media_seconds) - float(payload["duration"]), 2)
+    except (TypeError, ValueError):
+        return payload
+    return dict(payload, duration_delta=delta)
+
+
+def lyric_payload(record, lines, media_seconds):
+    record = record or {}
+    return with_media_delta({
+        "synced": True,
+        "lines": lines,
+        "source": record.get("source") or "lrclib",
+        "duration": record.get("duration"),
+        "matched": {
+            "title": record.get("title"),
+            "artist": record.get("artist"),
+            "album": record.get("album"),
+        },
+    }, media_seconds)
+
 
 @app.get("/api/lyrics")
 @rate_limit("lyrics", 12, 10)
 def lyrics():
+    """Return the words of the song that is actually playing.
+
+    Every candidate is verified against this upload's title, artist and length
+    before it is used: LRCLIB happily returns a shortened single or a remixed
+    edit of the same song, and timing those against the album cut drifts by
+    seconds. Only a track nothing matches is reported as lyric-less.
+    """
     title, artist = clean_track_meta(request.args.get("title"), request.args.get("artist"))
     title, artist = title[:200], artist[:200]
     track_id = clean(request.args.get("track_id"))
-    duration = request.args.get("duration") or ""
+    duration_raw = request.args.get("duration") or ""
     if track_id and not valid_video_id(track_id):
         track_id = None
+    seconds = parse_duration(duration_raw)
+    cache_key = "{0}@{1}".format(
+        track_id or f"{title.lower()}|{artist.lower()}", int(round(seconds or 0))
+    )
+    cached = lyric_cache_get(cache_key)
+    if cached is not None:
+        return jsonify(with_media_delta(cached, seconds))
+
+    records = []
     plain = ""
+    matched = None
     try:
-        # 1. LRCLIB is the preferred source for time-synced lyrics: query artist,
-        #    title, and duration so the best matching record wins. LRCLIB requires
-        #    duration in SECONDS — the frontend sends "m:ss", so convert first.
-        seconds = parse_duration(duration)
-        lrclib_params = {"track_name": title, "artist_name": artist}
-        if seconds is not None:
-            lrclib_params["duration"] = seconds
-        params = urllib.parse.urlencode(lrclib_params)
-        try:
-            with urllib.request.urlopen(f"https://lrclib.net/api/get?{params}", timeout=8) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            parsed = parse_lrc(data.get("syncedLyrics", ""))
+        records = rank_lyric_records(fetch_lrclib_records(title, artist), title, artist, seconds)
+        if not records:
+            exact = fetch_lrclib_exact(title, artist, seconds)
+            records = rank_lyric_records([exact] if exact else [], title, artist, seconds)
+        for record in records:
+            if not record.get("synced"):
+                continue
+            parsed = parse_lrc(record["synced"])
             if parsed:
-                return jsonify({"synced": True, "lines": parsed, "source": "lrclib"})
-            plain = str(data.get("plainLyrics") or "").strip()
-        except Exception:
-            pass
+                payload = lyric_payload(record, parsed, seconds)
+                lyric_cache_put(cache_key, payload)
+                return jsonify(payload)
+        for record in records:
+            if record.get("plain"):
+                plain, matched = record["plain"], record
+                break
+    except Exception:
+        plain, matched = "", None
 
-        # 2. LRCLIB's search endpoint is more forgiving when an exact metadata
-        #    match is unavailable (remixes, alternate punctuation, and uploads
-        #    with slightly different durations). Prefer the first synced hit.
+    if not plain:
+        # NetEase carries recordings LRCLIB has never indexed.
         try:
-            search_query = urllib.parse.quote(f"{artist} {title}")
-            with urllib.request.urlopen(
-                f"https://lrclib.net/api/search?q={search_query}", timeout=8
-            ) as response:
-                hits = json.loads(response.read().decode("utf-8"))
-            if isinstance(hits, list):
-                for hit in hits:
-                    if not isinstance(hit, dict) or not hit.get("syncedLyrics"):
-                        continue
-                    parsed = parse_lrc(hit.get("syncedLyrics", ""))
-                    if parsed:
-                        return jsonify({"synced": True, "lines": parsed, "source": "lrclib-search"})
+            for record in rank_lyric_records(fetch_netease_records(title, artist), title, artist, seconds)[:2]:
+                body = load_netease_lyrics(record)
+                parsed = [line for line in parse_lrc(body) if not _LYRIC_CREDIT_RE.match(line["text"])]
+                if parsed:
+                    payload = lyric_payload(record, parsed, seconds)
+                    lyric_cache_put(cache_key, payload)
+                    return jsonify(payload)
+                if body and not plain:
+                    plain, matched = strip_lyric_timestamps(body), record
         except Exception:
             pass
 
-        # 3. Fall back to YouTube Music's native lyrics when LRCLIB has no record.
-        client = get_yt()
-        if client is not None and track_id:
-            try:
+    if not plain:
+        # YouTube Music's own lyrics follow the video id, so they always belong
+        # to this song even when every external catalogue disagrees.
+        try:
+            client = get_yt()
+            if client is not None and track_id:
                 watch = client.get_watch_playlist(videoId=track_id, limit=1)
-                lyrics_id = watch.get("lyrics", {}).get("browseId") if isinstance(watch.get("lyrics"), dict) else watch.get("lyrics")
+                lyrics_ref = watch.get("lyrics", {})
+                lyrics_id = lyrics_ref.get("browseId") if isinstance(lyrics_ref, dict) else lyrics_ref
                 if lyrics_id and hasattr(client, "get_lyrics"):
                     result = client.get_lyrics(lyrics_id) or {}
-                    plain = plain or str(result.get("lyrics") or "").strip()
-                    parsed = parse_lrc(result.get("lyrics", ""))
+                    body = str(result.get("lyrics") or "").strip()
+                    parsed = [line for line in parse_lrc(body) if not _LYRIC_CREDIT_RE.match(line["text"])]
                     if parsed:
-                        return jsonify({"synced": True, "lines": parsed})
-            except Exception:
-                pass
-        # 4. Never degrade to a dead text block: synthesize proportional timestamps
-        #    from whatever plain lyrics we found so the frontend lines stay clickable.
-        if plain:
-            lines = estimate_timestamps(plain, duration)
-            if lines:
-                return jsonify({"synced": True, "estimated": True, "lines": lines, "text": plain})
-        return jsonify({"synced": False, "text": plain, "lines": []})
-    except Exception:
-        if plain:
-            lines = estimate_timestamps(plain, duration)
-            if lines:
-                return jsonify({"synced": True, "estimated": True, "lines": lines, "text": plain})
-        return jsonify({"synced": False, "text": plain, "lines": []})
+                        payload = lyric_payload({"title": title, "artist": artist, "source": "ytmusic"}, parsed, seconds)
+                        lyric_cache_put(cache_key, payload)
+                        return jsonify(payload)
+                    plain = plain or body
+        except Exception:
+            pass
+
+    if plain:
+        lines = estimate_timestamps(plain, duration_raw)
+        if lines:
+            payload = {
+                "synced": True,
+                "estimated": True,
+                "lines": lines,
+                "text": plain,
+                "source": (matched or {}).get("source") or "estimate",
+                "duration": (matched or {}).get("duration"),
+            }
+            lyric_cache_put(cache_key, payload)
+            return jsonify(with_media_delta(payload, seconds))
+
+    if any(record.get("instrumental") for record in records):
+        return jsonify({"synced": False, "text": "", "lines": [], "instrumental": True})
+    return jsonify({"synced": False, "text": plain, "lines": []})
 
 
 @app.get("/api/karaoke-lyrics")
@@ -2201,16 +3062,30 @@ def karaoke_lyrics():
 
         raw_lines = []
         seconds = parse_duration(duration)
-        params = {"track_name": title[:200], "artist_name": artist[:200]}
-        if seconds is not None:
-            params["duration"] = seconds
+        search_title, search_artist = title[:200], artist[:200]
         try:
-            query = urllib.parse.urlencode(params)
-            with urllib.request.urlopen(f"https://lrclib.net/api/get?{query}", timeout=6) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            raw_lines = parse_lrc(payload.get("syncedLyrics", ""))
+            for record in rank_lyric_records(
+                fetch_lrclib_records(search_title, search_artist), search_title, search_artist, seconds
+            ):
+                if record.get("synced"):
+                    raw_lines = parse_lrc(record["synced"])
+                    if raw_lines:
+                        break
         except Exception:
             raw_lines = []
+
+        if not raw_lines:
+            # NetEase follows the same rules here: verified record only.
+            try:
+                for record in rank_lyric_records(fetch_netease_records(title, artist), title, artist, seconds)[:2]:
+                    raw_lines = [
+                        line for line in parse_lrc(load_netease_lyrics(record))
+                        if not _LYRIC_CREDIT_RE.match(line["text"])
+                    ]
+                    if raw_lines:
+                        break
+            except Exception:
+                raw_lines = []
 
         if not raw_lines:
             client = get_yt()
@@ -2820,18 +3695,45 @@ def smart_mix():
 
 
 @app.get("/api/soundcloud/search")
+@rate_limit("soundcloud", 12, 10)
 def soundcloud_search():
-    """Search SoundCloud when a client id is configured."""
+    """Search SoundCloud in the app's song shape, in the same order as YouTube."""
     query = clean(request.args.get("q"))[:120]
     if not query:
-        return jsonify({"tracks": []})
+        return jsonify({"songs": [], "results": [], "tracks": []})
+    try:
+        limit = min(max(int(request.args.get("limit") or 20), 1), 50)
+    except (TypeError, ValueError):
+        limit = 20
     provider = SoundCloudProvider()
     if not provider.enabled:
-        return jsonify({"error": "SoundCloud is not configured", "tracks": []}), 503
+        # Not configured is a normal state, not a failure: answer 200 with an
+        # explicit flag so every client can show a calm setup hint.
+        return jsonify({"source": "soundcloud", "configured": False,
+                        "songs": [], "results": [], "tracks": []})
     try:
-        return jsonify({"tracks": provider.search(query, request.args.get("limit", 20))})
+        songs = provider.search_songs(query, limit)
+        return jsonify({"source": "soundcloud", "songs": songs, "results": songs, "tracks": songs})
+    except Exception:
+        traceback.print_exc()
+        return jsonify({"error": "SoundCloud unavailable", "songs": []}), 502
+
+
+@app.get("/api/soundcloud/audio/<track_id>")
+@rate_limit("soundcloud-audio", 24, 10)
+def soundcloud_audio(track_id):
+    """Serve one SoundCloud song as a file. Encrypted streams answer 502."""
+    if not re.fullmatch(r"\d{3,20}", track_id or ""):
+        return jsonify({"error": "Bad track id"}), 400
+    provider = SoundCloudProvider()
+    try:
+        payload, mime = provider.fetch_audio(track_id)
     except Exception as exc:
-        return jsonify({"error": str(exc), "tracks": []}), 502
+        return jsonify({"error": str(exc) or "not available", "stream": "none"}), 502
+    response = Response(payload, mimetype=mime)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Accept-Ranges"] = "bytes"
+    return response
 
 
 @app.post("/api/soundcloud/sync")
@@ -3497,23 +4399,50 @@ def discovery_shelf():
     return jsonify({"recommendations": combined})
 
 
+ACCOUNT_CACHE_PATH = DATA_DIR / "account_cache.json"
+
+
+def _save_account_cache(account):
+    """Remember the last known account so a lapsed session can still identify
+    itself instead of showing an empty card."""
+    try:
+        ACCOUNT_CACHE_PATH.write_text(json.dumps(account), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _load_account_cache():
+    try:
+        data = json.loads(ACCOUNT_CACHE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and data.get("name") else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 @app.get("/api/account")
 def account():
-    """Report which Google account the active credentials belong to, so the
-    UI can verify the browser.json tokens map to the primary listening
-    profile (strict account alignment) instead of silently serving a
-    different profile's personalized data.
+    """Report which Google account the active credentials belong to.
+
+    Falls back to the last successful lookup when the session has lapsed (or
+    there is no credential file at all), flagged with ``cached`` so the UI can
+    say "last known" instead of pretending the session is healthy.
     """
     client = get_yt()
     if client is None:
-        return jsonify({"authenticated": False, "account": None})
+        cached = _load_account_cache()
+        return jsonify({"authenticated": False, "account": cached, "cached": bool(cached)})
     try:
         info = client.get_account_info() or {}
-        return jsonify({"authenticated": True,
-                        "account": {"name": clean(info.get("accountName")),
-                                    "handle": clean(info.get("channelHandle")),
-                                    "photo": clean(info.get("accountPhotoUrl"))}})
+        payload = {"name": clean(info.get("accountName")),
+                   "handle": clean(info.get("channelHandle")),
+                   "photo": clean(info.get("accountPhotoUrl"))}
+        if payload["name"]:
+            _save_account_cache(payload)
+        return jsonify({"authenticated": True, "account": payload})
     except Exception as exc:
+        cached = _load_account_cache()
+        if cached:
+            return jsonify({"authenticated": False, "account": cached, "cached": True, "error": str(exc)})
         return jsonify({"authenticated": False, "account": None, "error": str(exc)}), 502
 
 
@@ -3793,19 +4722,35 @@ def recent_playlists():
                                         "thumbnail": row["thumbnail"], "count": row["track_count"]} for row in rows]})
 
 
+YTM_FEED_CACHE = {"at": 0.0, "payload": None}
+YTM_FEED_TTL = 300  # seconds; the home feed is personalized but not real-time
+
+
 @app.get("/api/ytm/feed")
-@rate_limit("ytm-feed", 6, 15)
+@rate_limit("ytm-feed", 12, 15)
 def ytm_feed():
-    """Proxy YouTube Music's native multi-shelf home feed (Quick picks, From
-    the community, etc.) so the Discover view shows the same personalized
-    shelves as the YouTube Music web interface."""
+    """Mirror the signed-in account's YouTube Music home feed.
+
+    Every personalized shelf is returned with normalized items: songs carry a
+    playable videoId + duration, while playlists, albums and artists carry the
+    browse id the UI needs to open them. Results are cached briefly so tab
+    switches and the Home refresh button stay snappy.
+    """
     client = get_yt()
     if client is None:
         return jsonify({"error": "Not authenticated", "shelves": []}), 401
     try:
-        feed = client.get_home(limit=8)
+        limit = max(1, min(int(request.args.get("limit", 12)), 20))
+    except (TypeError, ValueError):
+        limit = 12
+    refresh = str(request.args.get("refresh", "")).lower() in ("1", "true", "yes")
+    cached = YTM_FEED_CACHE.get("payload")
+    if cached and not refresh and time.time() - YTM_FEED_CACHE["at"] < YTM_FEED_TTL:
+        return jsonify(cached), 200
+    try:
+        feed = client.get_home(limit=limit)
         shelves = []
-        for shelf in feed or []:
+        for index, shelf in enumerate(feed or []):
             contents = shelf.get("contents") or []
             if not contents:
                 continue
@@ -3816,7 +4761,12 @@ def ytm_feed():
                 video_id = clean(item.get("videoId"))
                 playlist_id = clean(item.get("playlistId"))
                 browse_id = clean(item.get("browseId"))
-                item_type = "song" if video_id else ("playlist" if (playlist_id or browse_id) else "item")
+                reported_type = clean(item.get("resultType") or item.get("type")).lower()
+                item_type = "song" if video_id else ("playlist" if playlist_id else "item")
+                if browse_id:
+                    item_type = ("artist" if browse_id.startswith("UC") else
+                                 "album" if browse_id.startswith("MPRE") else
+                                 "playlist" if browse_id.startswith(("VL", "PL", "RD", "OLAK")) else "item")
 
                 if item_type == "song":
                     track = track_data(item)
@@ -3824,9 +4774,15 @@ def ytm_feed():
                         continue
                     items.append({
                         "id": track["videoId"],
+                        "videoId": track["videoId"],
                         "type": "song",
                         "title": track["title"],
                         "subtitle": track["artist"],
+                        "artist": track["artist"],
+                        "artistId": track.get("artistId"),
+                        "album": track.get("album"),
+                        "albumId": track.get("albumId"),
+                        "duration": track.get("duration"),
                         "thumbnail": track["thumbnail"],
                         "track_count": item.get("itemCount"),
                         "views": item.get("views"),
@@ -3837,6 +4793,8 @@ def ytm_feed():
                 item_id = playlist_id or browse_id
                 if not title or not item_id:
                     continue
+                if reported_type in ("album", "artist"):
+                    item_type = reported_type
                 items.append({
                     "id": item_id,
                     "type": item_type,
@@ -3847,12 +4805,17 @@ def ytm_feed():
                     "views": item.get("views"),
                 })
             if items:
-                shelves.append({"title": shelf.get("title") or "Discover",
+                shelves.append({"id": f"shelf-{index}",
+                                "title": shelf.get("title") or "Your YouTube home",
                                 "strapline": shelf.get("strapline") or "", "items": items})
-        return jsonify({"shelves": shelves}), 200
+        payload = {"shelves": shelves}
+        YTM_FEED_CACHE["payload"], YTM_FEED_CACHE["at"] = payload, time.time()
+        return jsonify(payload), 200
     except Exception as exc:
         traceback.print_exc()
         print(f"YTM feed failed: {exc}", flush=True)
+        if YTM_FEED_CACHE.get("payload"):
+            return jsonify({**YTM_FEED_CACHE["payload"], "cached": True}), 200
         return jsonify({"error": str(exc), "shelves": []}), 502
 
 
@@ -3893,6 +4856,9 @@ def playlists():
     client = get_yt()
     if client is None:
         return api_error(RuntimeError("ytmusicapi is not available"))
+    cached = phone_cache_read('playlists')
+    if cached is not None:
+        return jsonify(cached)
     try:
         result = []
         for p in client.get_library_playlists(limit=None):
@@ -3912,7 +4878,11 @@ def playlists():
             if cached is not None:
                 return jsonify({"cached": True, "playlists": cached})
         save_library_cache("playlists", result)
-        return jsonify(result)
+        # Generated crates sit next to real playlists; their detail route is
+        # served below from the listening history.
+        payload = result + _auto_playlists()
+        phone_cache_write('playlists', payload)
+        return jsonify(payload)
     except Exception as exc:
         # A lapsed session must never hard-lock the library: serve the last known
         # playlist list (the session banner already tells the user to reconnect).
@@ -4042,6 +5012,17 @@ def playlist(pid):
     client = get_yt()
     if client is None:
         return api_error(RuntimeError("ytmusicapi is not available"))
+    cached = phone_cache_read('playlist:' + pid)
+    if cached is not None:
+        return jsonify(cached)
+    if pid.startswith("auto-"):
+        meta = AUTO_PLAYLIST_META.get(pid)
+        if not meta:
+            return jsonify({"error": "Unknown playlist"}), 404
+        tracks = _auto_playlist_tracks(pid.replace("auto-", ""), limit=60)
+        return jsonify({"id": pid, "title": meta[0], "description": meta[1], "owned": False,
+                        "auto": True, "thumbnail": tracks[0]["thumbnail"] if tracks else None,
+                        "tracks": tracks})
     if not valid_playlist_id(pid):
         return jsonify({"error": "Invalid playlist id"}), 400
     try:
@@ -4086,11 +5067,13 @@ def playlist(pid):
                 owned = clean(pid) in library_ids
         except Exception:
             owned = False
-        return jsonify({"id": clean(pid), "title": clean(data.get("title") or data.get("playlistTitle") or pid),
-                        "owned": owned,
-                        "thumbnail": thumbnail(data.get("thumbnails")) or (tracks[0].get("thumbnail") if tracks else None),
-                        "canvas": artwork(data.get("thumbnails"))["canvas"] or (tracks[0].get("canvas") if tracks else None),
-                        "tracks": tracks})
+        payload = {"id": clean(pid), "title": clean(data.get("title") or data.get("playlistTitle") or pid),
+                   "owned": owned,
+                   "thumbnail": thumbnail(data.get("thumbnails")) or (tracks[0].get("thumbnail") if tracks else None),
+                   "canvas": artwork(data.get("thumbnails"))["canvas"] or (tracks[0].get("canvas") if tracks else None),
+                   "tracks": tracks}
+        phone_cache_write('playlist:' + pid, payload)
+        return jsonify(payload)
     except Exception as exc:
         return api_error(exc)
 
@@ -4277,6 +5260,50 @@ audio_stream_cache = {}
 audio_stream_cache_lock = threading.Lock()
 
 
+class TrackUnavailable(RuntimeError):
+    """The provider says this track is gone (a permanent refusal)."""
+
+
+# "Unavailable" is a permanent answer. Remembering it keeps the queue from
+# paying four extraction passes per dead track on every retry, which is what
+# made playback look frozen for seconds. Thirty minutes is long enough to cover
+# a listening session but still rechecks region blocks that later expire.
+UNAVAILABLE_TTL = 30 * 60
+unavailable_tracks = {}
+unavailable_lock = threading.Lock()
+# Deliberately narrow: "not available" also covers region and age blocks that
+# do expire, and those must not be hidden from the listener for 30 minutes.
+_GONE_MARKERS = (
+    "this video is unavailable",
+    "video unavailable",
+    "private video",
+    "has been removed",
+    "removed by the uploader",
+    "account associated with this video has been terminated",
+)
+def _unavailable_reason(exc):
+    text = str(exc).lower()
+    return next((marker for marker in _GONE_MARKERS if marker in text), None)
+
+
+def _known_unavailable(video_id):
+    now = time.time()
+    with unavailable_lock:
+        expiry = unavailable_tracks.get(video_id)
+        if expiry and expiry > now:
+            return True
+        if expiry or len(unavailable_tracks) > 512:
+            for key, value in list(unavailable_tracks.items()):
+                if value <= now:
+                    unavailable_tracks.pop(key, None)
+        return False
+
+
+def _mark_unavailable(video_id):
+    with unavailable_lock:
+        unavailable_tracks[video_id] = time.time() + UNAVAILABLE_TTL
+
+
 def _progressive_video_url(video_id):
     """Resolve one browser-playable, pre-muxed stream without runtime muxing.
 
@@ -4294,11 +5321,17 @@ def _progressive_video_url(video_id):
     instead of failing.
     """
     import yt_dlp
+    if _known_unavailable(video_id):
+        raise TrackUnavailable("This track is not available on YouTube")
+    # Only the default client set is reliable: forcing android/ios returns no
+    # usable formats and forcing mweb/tv answers "The page needs to be
+    # reloaded". Account cookies are also harmful here: YouTube rejects a
+    # request that carries the browser session and asks for a page reload.
     attempts = [
-        {"extractor_args": {"youtube": {"player_client": ["android", "ios"]}},
-         "http_headers": None},
-        {"extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
-         "http_headers": auth_headers() or None},
+        {"extractor_args": None},
+        # Default clients often advertise only DASH/HLS, which a plain <video>
+        # cannot play. android_vr still serves the muxed 360p MP4 (format 18).
+        {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
     ]
     last_error = None
     for attempt in attempts:
@@ -4311,8 +5344,8 @@ def _progressive_video_url(video_id):
             "no_warnings": True,
             "noplaylist": True,
             "socket_timeout": 15,
-            "http_headers": attempt["http_headers"],
-            "extractor_args": attempt["extractor_args"],
+            "js_engine": "node",
+            "extractor_args": attempt["extractor_args"] or {},
         }
         try:
             with yt_dlp.YoutubeDL(options) as downloader:
@@ -4322,6 +5355,9 @@ def _progressive_video_url(video_id):
                 return url, info.get("title")
             last_error = RuntimeError("No progressive video stream is available for this track")
         except Exception as exc:
+            if _unavailable_reason(exc):
+                _mark_unavailable(video_id)
+                raise TrackUnavailable("This track is not available on YouTube") from exc
             last_error = exc
     raise last_error or RuntimeError("No progressive video stream is available for this track")
 
@@ -4348,6 +5384,8 @@ def _resolve_video_payload(video_id):
         with video_stream_cache_lock:
             video_stream_cache[video_id] = {"url": url, "title": title, "timestamp": time.time()}
         return jsonify({"url": url, "stream_url": url, "title": title, "cached": False})
+    except TrackUnavailable as exc:
+        return jsonify({"error": str(exc), "url": None, "stream_url": None, "gone": True}), 410
     except Exception as exc:
         print(f"Progressive video resolver failed for {video_id}: {exc}", flush=True)
         return jsonify({"error": str(exc), "url": None, "stream_url": None}), 502
@@ -4433,37 +5471,36 @@ def resolve_stream_url(video_id, quality="high"):
     Returns (url, title). Crucially, cookies are NOT sent on the first passes:
     passing the browser Cookie header makes some extractions return
     storyboard-only formats (sb0-sb3) with no audio, which previously caused
-    silent "Track unavailable" playback failures. Cookies are only used as a
-    last-resort retry for age-gated content that needs them.
+    silent "Track unavailable" playback failures. Account cookies are never
+    passed at all: YouTube answers a request that carries the browser session
+    with a bot check ("The page needs to be reloaded") instead of formats.
+
+    Raises TrackUnavailable when YouTube says the video itself is gone, so the
+    player can skip it at once instead of paying four extraction passes.
     """
     if quality not in QUALITY_FORMATS:
         quality = "high"
+    if _known_unavailable(video_id):
+        raise TrackUnavailable("This track is not available on YouTube")
     import yt_dlp
+    # Same rule as the video ladder: default clients only, and no account
+    # cookies (YouTube answers them with a bot check instead of formats).
     attempts = [
-        {"format": QUALITY_FORMATS[quality],
-         "extractor_args": {"youtube": {"player_client": ["android", "ios"]}},
-         "headers": None},
-        {"format": "ba/b/bestaudio/best",
-         "extractor_args": {"youtube": {"player_client": ["mweb", "ios", "android", "web"]}},
-         "headers": None},
-        {"format": QUALITY_FORMATS[quality],
-         "extractor_args": {"youtube": {"player_client": ["android", "ios"]}},
-         "headers": auth_headers() or None},
-        {"format": "ba/b/bestaudio/best",
-         "extractor_args": {"youtube": {"player_client": ["mweb", "ios", "android", "web"]}},
-         "headers": auth_headers() or None},
+        {"format": QUALITY_FORMATS[quality]},
+        {"format": "ba/b/bestaudio/best"},
     ]
     for index, opts in enumerate(attempts, start=1):
         try:
             ydl_opts = {
                 "format": opts["format"],
-                "ignore_no_formats_error": True,
+                # Do NOT ignore a no-formats result: for a deleted video yt-dlp
+                # reports "This video is unavailable" there, which lets the
+                # player skip it at once instead of retrying every pass.
                 "quiet": True,
                 "no_warnings": True,
                 "noplaylist": True,
                 "js_engine": "node",
-                "http_headers": opts["headers"],
-                "extractor_args": opts["extractor_args"],
+                "extractor_args": {},
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
@@ -4471,10 +5508,42 @@ def resolve_stream_url(video_id, quality="high"):
             if url:
                 return url, info.get("title")
             print(f"No playable format for {video_id} on pass {index}", flush=True)
+        except TrackUnavailable:
+            raise
         except Exception as exc:
+            if _unavailable_reason(exc):
+                _mark_unavailable(video_id)
+                print(f"Track permanently unavailable: {video_id}", flush=True)
+                raise TrackUnavailable("This track is not available on YouTube") from exc
             print(f"Stream pass {index} failed for {video_id}: {exc}", flush=True)
             continue
     return None, None
+
+
+def _cached_stream_url(video_id, quality):
+    """Resolve through one cache shared by /api/stream and /api/proxy.
+
+    The proxy used to re-extract the stream on every Range request, so seeking
+    cost a full yt-dlp pass and a transient extraction error stopped playback
+    mid-track.
+    """
+    now = time.time()
+    with audio_stream_cache_lock:
+        hit = audio_stream_cache.get(video_id)
+        if hit and now - hit["timestamp"] < AUDIO_STREAM_TTL:
+            return hit["url"], hit.get("title")
+        if hit:
+            audio_stream_cache.pop(video_id, None)
+    url, title = resolve_stream_url(video_id, quality)
+    if url:
+        with audio_stream_cache_lock:
+            audio_stream_cache[video_id] = {"url": url, "title": title, "timestamp": time.time()}
+    return url, title
+
+
+def _forget_stream_url(video_id):
+    with audio_stream_cache_lock:
+        audio_stream_cache.pop(video_id, None)
 
 
 def _iter_remote(remote):
@@ -4549,17 +5618,7 @@ def stream(track_id):
         stream_url = None
         title = None
         if source == "youtube":
-            now = time.time()
-            with audio_stream_cache_lock:
-                cached_result = audio_stream_cache.get(source_id)
-                if cached_result and now - cached_result["timestamp"] < AUDIO_STREAM_TTL:
-                    stream_url = cached_result["url"]
-                    title = cached_result.get("title")
-            if not stream_url:
-                stream_url, title = resolve_stream_url(source_id, quality)
-                if stream_url:
-                    with audio_stream_cache_lock:
-                        audio_stream_cache[source_id] = {"url": stream_url, "title": title, "timestamp": time.time()}
+            stream_url, title = _cached_stream_url(source_id, quality)
         else:
             stream_url = source_stream_url(source, source_id, resolved.get("stream_url"))
         if not stream_url:
@@ -4576,6 +5635,8 @@ def stream(track_id):
         return jsonify({"url": proxy_path, "cached": False, "title": title,
                         "source": source, "source_id": source_id, "video_id": source_id,
                         "canonical_id": track_id if valid_canonical_id(track_id) else None})
+    except TrackUnavailable as exc:
+        return jsonify({"error": str(exc), "url": None, "gone": True}), 410
     except Exception as exc:
         logger.error(
             "Stream resolver failed",
@@ -4624,16 +5685,30 @@ def proxy_stream(video_id):
     if not valid_video_id(video_id):
         return jsonify({"error": "Invalid video id"}), 400
     video_id = clean(video_id)
+    audio_only = request.args.get("audio") == "1"
+    # The phone asks for audio only. The desktop cache can hold video files,
+    # so skip it and resolve the best standalone audio stream instead.
     cached = cached_audio(video_id)
+    if cached is not None and audio_only and not _file_is_audio(cached):
+        cached = None
+    if cached is None and audio_only and request.args.get("file") == "1":
+        # A file download must be fast: fetch the audio into the cache first
+        # instead of relaying a throttled YouTube stream.
+        cached = fetch_audio_file(video_id)
     if cached is not None:
         response = send_file(cached, conditional=True)
+        if audio_only and cached.suffix.lower() in (".webm", ".mp4", ".m4a", ".mkv"):
+            response.headers["Content-Type"] = ("audio/webm" if cached.suffix.lower() == ".webm"
+                                                else "audio/mp4")
         response.headers["Accept-Ranges"] = "bytes"
         return response
     quality = request.args.get("quality") or SETTINGS.get("quality", "high")
     try:
-        stream_url, _ = resolve_stream_url(video_id, quality)
+        stream_url, _ = _cached_stream_url(video_id, quality)
         if not stream_url:
             raise RuntimeError("yt-dlp returned no playable format")
+    except TrackUnavailable as exc:
+        return jsonify({"error": str(exc), "gone": True}), 410
     except Exception as exc:
         logger.error(
             "Proxy resolution failed",
@@ -4647,8 +5722,18 @@ def proxy_stream(video_id):
         headers["Range"] = range_header
     remote = None
     try:
-        upstream = urllib.request.Request(stream_url, headers=headers)
-        remote = urllib.request.urlopen(upstream, timeout=30)
+        try:
+            remote = urllib.request.urlopen(urllib.request.Request(stream_url, headers=headers), timeout=30)
+        except Exception as exc:
+            if getattr(exc, "code", None) not in (403, 410):
+                raise
+            # The cached direct URL expired or was refused. Resolve once more
+            # and retry, so a good track is never skipped over a stale URL.
+            _forget_stream_url(video_id)
+            stream_url, _ = _cached_stream_url(video_id, quality)
+            if not stream_url:
+                raise
+            remote = urllib.request.urlopen(urllib.request.Request(stream_url, headers=headers), timeout=30)
         response = Response(
             stream_with_context(_iter_remote(remote)),
             status=206 if range_header else 200,
@@ -4674,6 +5759,390 @@ def proxy_stream(video_id):
         return jsonify({"error": str(exc)}), 502
 
 
+
+# ---------------------------------------------------------------------------
+# Library health, same-track repair, auto playlists, offline downloads and the
+# diagnostic report. These exist because a YouTube video can disappear at any
+# time: the player must notice, find the same song elsewhere, and keep playing
+# instead of stopping.
+# ---------------------------------------------------------------------------
+import logging
+import platform
+from collections import deque
+
+MIN_REPAIR_SCORE = 0.72
+_TRACK_NOISE = re.compile(
+    r"[\(\[][^\)\]]*(?:official|video|audio|lyric|visuali[sz]er|remaster|edit|"
+    r"live|explicit|clean|hd|4k|hq|mv|m/v)[^\)\]]*[\)\]]",
+    re.IGNORECASE,
+)
+
+
+def _norm_text(value):
+    """Lowercase, strip brackets/noise words, keep only letters and digits."""
+    text = _TRACK_NOISE.sub(" ", str(value or "").lower())
+    text = re.sub(r"\b(feat\.?|ft\.?|featuring|with|prod\.?|the)\b", " ", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(text.split())
+
+
+def _seconds(value):
+    """Accept 213, '213' or '3:33' and return seconds."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    if ":" in text:
+        try:
+            parts = [float(part) for part in text.split(":")]
+        except ValueError:
+            return 0.0
+        seconds = 0.0
+        for part in parts:
+            seconds = seconds * 60 + part
+        return seconds
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+# Versions that are a different recording, even with the same title.
+_ALT_VERSION = re.compile(r"karaoke|cover|parody|sped up|slowed|nightcore|instrumental|"
+                          r"8-bit|piano version|mash-?up|reaction|tutorial", re.IGNORECASE)
+
+
+def _score_candidate(candidate, title, artist, duration):
+    """Score a search hit against the dead track.
+
+    The artist gate is hard: a cover by another artist is never a replacement,
+    even when the title and the length match. Nothing is better than the wrong
+    song.
+    """
+    want_title, want_artist = _norm_text(title), _norm_text(artist)
+    have_title = _norm_text(candidate.get("title"))
+    have_artist = _norm_text(candidate.get("artist"))
+    raw_title = str(candidate.get("title") or "")
+    if want_artist and not (want_artist in have_artist or have_artist in want_artist
+                            or want_artist in have_title):
+        return 0.0, []
+    if _ALT_VERSION.search(raw_title) and not _ALT_VERSION.search(str(title or "")):
+        return 0.0, []
+    score, reasons = 0.0, ["artist"]
+    if want_title and want_title == have_title:
+        score += 0.60
+        reasons.append("exact title")
+    elif want_title and (want_title in have_title or have_title in want_title):
+        score += 0.40
+        reasons.append("close title")
+    else:
+        words = set(want_title.split())
+        overlap = len(words & set(have_title.split())) / max(1, len(words))
+        score += 0.30 * overlap
+        if overlap >= 0.7:
+            reasons.append("title words")
+    score += 0.25
+    want_seconds = _seconds(duration)
+    have_seconds = _seconds(candidate.get("duration"))
+    if want_seconds > 5 and have_seconds > 5:
+        delta = abs(want_seconds - have_seconds)
+        if delta <= 3:
+            score += 0.15
+            reasons.append("same length")
+        elif delta <= 8:
+            score += 0.05
+            reasons.append("similar length")
+        else:
+            return 0.0, []  # a live or extended cut is a different recording
+    return round(score, 3), reasons
+
+
+def _collect_candidates(client, query, filters):
+    found = []
+    for filter_name in filters:
+        try:
+            if filter_name:
+                raw = client.search(query, filter=filter_name, limit=10) or []
+            else:
+                raw = client.search(query, limit=10) or []
+        except TypeError:
+            raw = client.search(query, filter=filter_name) or []
+        except Exception as exc:
+            print(f"Repair search failed for {query!r} ({filter_name}): {exc}", flush=True)
+            continue
+        found.extend(item for item in raw if isinstance(item, dict))
+    return found
+
+
+def find_same_track(title, artist, duration=None, exclude=None):
+    """Return the best same-song replacement, or None when nothing is sure."""
+    client = get_yt()
+    if client is None or not clean(title):
+        return None
+    title_text, artist_text = clean(title), clean(artist)
+    queries = [" ".join(part for part in (title_text, artist_text) if part)]
+    if artist_text:
+        queries.append(" ".join(part for part in (artist_text, title_text) if part))
+    if title_text:
+        queries.append(title_text)
+    best, best_score = None, 0.0
+    for query in queries:
+        for item in _collect_candidates(client, query, ("songs", "videos")):
+            candidate = search_item(item, "song")
+            if not candidate or not valid_video_id(candidate.get("videoId")):
+                continue
+            if exclude and candidate["videoId"] == exclude:
+                continue
+            score, reasons = _score_candidate(candidate, title_text, artist_text, duration)
+            if score > best_score:
+                best = dict(candidate)
+                best["score"] = score
+                best["reasons"] = reasons
+                best_score = score
+        if best and best_score >= MIN_REPAIR_SCORE:
+            return best
+    return best if best and best_score >= MIN_REPAIR_SCORE else None
+
+
+@app.post("/api/tracks/health")
+@rate_limit("track-health", 30, 20)
+def tracks_health():
+    """Report whether tracks are cached, alive, or gone from YouTube."""
+    payload = request.get_json(silent=True) or {}
+    ids = []
+    for value in (payload.get("video_ids") or [])[:8]:
+        value = clean(value)
+        if valid_video_id(value) and value not in ids:
+            ids.append(value)
+    probe = payload.get("probe", True) is not False
+    quality = SETTINGS.get("quality", "high")
+    results = {}
+    for video_id in ids:
+        if cached_audio(video_id):
+            results[video_id] = {"status": "cached"}
+        elif _known_unavailable(video_id):
+            results[video_id] = {"status": "gone"}
+        elif not probe:
+            results[video_id] = {"status": "unknown"}
+        else:
+            try:
+                url, _ = resolve_stream_url(video_id, quality)
+                results[video_id] = {"status": "ok" if url else "error"}
+            except TrackUnavailable:
+                results[video_id] = {"status": "gone"}
+            except Exception as exc:
+                results[video_id] = {"status": "error", "reason": str(exc)[:160]}
+    return jsonify({"results": results})
+
+
+@app.post("/api/tracks/repair")
+@rate_limit("track-repair", 20, 20)
+def tracks_repair():
+    """Find the same song again after YouTube refused the original video."""
+    payload = request.get_json(silent=True) or {}
+    video_id = clean(payload.get("video_id"))
+    if not valid_video_id(video_id):
+        return jsonify({"error": "Invalid video id"}), 400
+    title, artist, duration = payload.get("title"), payload.get("artist"), payload.get("duration")
+    replacement = find_same_track(title, artist, duration, exclude=video_id)
+    return jsonify({
+        "found": bool(replacement),
+        "original": {"video_id": video_id, "title": clean(title), "artist": clean(artist)},
+        "replacement": replacement,
+    })
+
+
+@app.post("/api/tracks/repair-playlist")
+@rate_limit("track-repair-scan", 10, 20)
+def tracks_repair_playlist():
+    """Check a slice of a playlist and propose replacements for dead tracks."""
+    payload = request.get_json(silent=True) or {}
+    pid = clean(payload.get("playlist_id"))
+    if not valid_playlist_id(pid):
+        return jsonify({"error": "Invalid playlist id"}), 400
+    offset = max(0, int(payload.get("offset") or 0))
+    limit = min(15, max(1, int(payload.get("limit") or 10)))
+    client = get_yt()
+    if client is None:
+        return api_error(RuntimeError("ytmusicapi is not available"))
+    try:
+        data = client.get_playlist(pid, limit=None)
+        tracks = [t for item in data.get("tracks", []) if (t := track_data(item))]
+    except Exception as exc:
+        return api_error(exc)
+    window = tracks[offset:offset + limit]
+    quality = SETTINGS.get("quality", "high")
+    dead, replacements = [], {}
+    for track in window:
+        video_id = clean(track.get("videoId") or track.get("id"))
+        if not valid_video_id(video_id):
+            continue
+        alive = bool(cached_audio(video_id))
+        if not alive:
+            try:
+                alive = bool(resolve_stream_url(video_id, quality)[0])
+            except TrackUnavailable:
+                alive = False
+            except Exception:
+                alive = True  # a network error is not proof that the track is gone
+        if alive:
+            continue
+        dead.append({"video_id": video_id, "title": track.get("title"), "artist": track.get("artist")})
+        match = find_same_track(track.get("title"), track.get("artist"), track.get("duration"), exclude=video_id)
+        if match:
+            replacements[video_id] = match
+    return jsonify({
+        "checked": len(window),
+        "total": len(tracks),
+        "offset": offset,
+        "next_offset": offset + limit if offset + limit < len(tracks) else None,
+        "dead": dead,
+        "replacements": replacements,
+    })
+
+
+# -- automatic playlists ----------------------------------------------------
+AUTO_PLAYLIST_META = {
+    "auto-night": ("Night Owl", "Songs you reach for after 10pm"),
+    "auto-rotation": ("Heavy Rotation", "Most played in the last 30 days"),
+    "auto-forgotten": ("Forgotten Gems", "Loved before, silent for months"),
+    "auto-energy": ("Full Throttle", "Your highest-energy tracks"),
+    "auto-slow": ("Slow Burn", "Calm tempo for late listening"),
+}
+_AUTO_TRACK_SQL = """SELECT video_id AS videoId, MAX(title) AS title, MAX(artist) AS artist,
+                            MAX(album) AS album, MAX(thumbnail_url) AS thumbnail,
+                            COUNT(*) AS plays, MAX(played_at_timestamp) AS last_played
+                     FROM listens"""
+
+
+def _auto_playlist_tracks(kind, limit=40):
+    queries = {
+        "night": _AUTO_TRACK_SQL + " WHERE CAST(strftime('%H', played_at_timestamp) AS INTEGER) IN (22,23,0,1,2,3)"
+                 " GROUP BY video_id ORDER BY plays DESC LIMIT ?",
+        "rotation": _AUTO_TRACK_SQL + " WHERE datetime(played_at_timestamp) >= datetime('now','-30 days')"
+                    " GROUP BY video_id ORDER BY plays DESC LIMIT ?",
+        "forgotten": _AUTO_TRACK_SQL + " GROUP BY video_id HAVING plays >= 2"
+                     " AND datetime(last_played) < datetime('now','-120 days') ORDER BY last_played ASC LIMIT ?",
+        "energy": _AUTO_TRACK_SQL + " WHERE energy IS NOT NULL GROUP BY video_id ORDER BY AVG(energy) DESC LIMIT ?",
+        "slow": _AUTO_TRACK_SQL.replace("MAX(thumbnail_url) AS thumbnail,", "MAX(thumbnail_url) AS thumbnail, AVG(bpm) AS bpm,")
+                + " WHERE bpm IS NOT NULL GROUP BY video_id ORDER BY ABS(AVG(bpm) - 90) ASC LIMIT ?",
+    }
+    sql = queries.get(kind)
+    if not sql:
+        return []
+    try:
+        with db_connection() as db:
+            rows = db.execute(sql, (limit,)).fetchall()
+    except Exception as exc:
+        print(f"Auto playlist {kind} failed: {exc}", flush=True)
+        return []
+    return [{"videoId": row["videoId"], "id": row["videoId"], "title": row["title"],
+             "artist": row["artist"], "album": row["album"], "thumbnail": row["thumbnail"]}
+            for row in rows]
+
+
+def _auto_playlists():
+    result = []
+    for playlist_id, (title, description) in AUTO_PLAYLIST_META.items():
+        tracks = _auto_playlist_tracks(playlist_id.replace("auto-", ""), limit=40)
+        if not tracks:
+            continue
+        result.append({"id": playlist_id, "title": title, "description": description,
+                       "count": len(tracks), "thumbnail": tracks[0]["thumbnail"],
+                       "owned": False, "auto": True})
+    return result
+
+
+@app.get("/api/auto-playlists")
+def auto_playlists():
+    return jsonify({"playlists": _auto_playlists()})
+
+
+@app.get("/api/downloads")
+def downloads_status():
+    """Which tracks the desktop can hand to the phone as saved files."""
+    ids = [clean(value) for value in request.args.get("ids", "").split(",") if valid_video_id(clean(value))][:100]
+    result = {}
+    for video_id in ids:
+        path = cached_audio(video_id)
+        try:
+            size = path.stat().st_size if path is not None else 0
+        except OSError:
+            size = 0
+        result[video_id] = {"cached": bool(path), "bytes": size}
+    return jsonify({"tracks": result, "cache": cache_info()})
+
+
+# -- diagnostics -------------------------------------------------------------
+DIAGNOSTIC_LINES = deque(maxlen=600)
+_REDACT = re.compile(r"(token|secret|cookie|authorization|key)=([^&\s;]+)", re.IGNORECASE)
+
+
+def _redact(value):
+    text = str(value or "")
+    text = _REDACT.sub(r"\1=***", text)
+    return re.sub(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40,}", "***", text)
+
+
+class _DiagnosticHandler(logging.Handler):
+    """Keep the last few hundred log records for the in-app diagnostic report."""
+
+    def emit(self, record):
+        try:
+            entry = {
+                "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.created)),
+                "level": record.levelname,
+                "logger": record.name,
+                "message": _redact(record.getMessage())[:800],
+            }
+            extra = getattr(record, "extra_data", None)
+            if isinstance(extra, dict) and extra:
+                entry["data"] = {str(k): _redact(v)[:300] for k, v in list(extra.items())[:12]}
+            if record.exc_info:
+                entry["where"] = _redact(traceback.format_exception_only(*record.exc_info[:2])[-1].strip())[:300]
+            DIAGNOSTIC_LINES.append(entry)
+        except Exception:
+            pass
+
+
+def _install_diagnostics():
+    root = logging.getLogger()
+    if any(isinstance(handler, _DiagnosticHandler) for handler in root.handlers):
+        return
+    handler = _DiagnosticHandler()
+    handler.setLevel(logging.INFO)
+    root.addHandler(handler)
+    if root.level > logging.INFO or root.level == logging.NOTSET:
+        root.setLevel(logging.INFO)
+
+
+_install_diagnostics()
+
+
+@app.get("/api/diagnostics/report")
+def diagnostics_report():
+    """Everything needed to diagnose a playback or connection fault."""
+    try:
+        import yt_dlp
+        yt_dlp_version = yt_dlp.version.__version__
+    except Exception:
+        yt_dlp_version = "missing"
+    remote = REMOTE_ACCESS.status()
+    return jsonify({
+        "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "app": {"python": platform.python_version(), "platform": platform.platform(),
+                "yt_dlp": yt_dlp_version},
+        "settings": {"quality": SETTINGS.get("quality"), "cache_limit_bytes": SETTINGS.get("cache_limit_bytes")},
+        "cache": cache_info(),
+        "unavailable_tracks": len(unavailable_tracks),
+        "remote": {"enabled": remote.get("enabled"), "devices": remote.get("devices"),
+                   "provider": TUNNEL_MANAGER.provider, "url": TUNNEL_MANAGER.public_url,
+                   "registry_active": REMOTE_REGISTRY.active, "registry_error": REMOTE_REGISTRY.error},
+        "log": list(DIAGNOSTIC_LINES)[-250:],
+    })
+
+
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 @app.route("/mobile")
@@ -4690,13 +6159,27 @@ def serve_frontend(path):
     return send_from_directory(STATIC_DIR, "index.html")
 
 
+def port_in_use(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+app.teardown_appcontext(close_db_connection)
+
 if __name__ == "__main__":
-    # Bind to all interfaces so the mobile remote and Party Mode guests can
-    # reach the host over the LAN; _lan_ip() hands guests the machine's real
-    # adapter address, never loopback. Set YTM_BIND_HOST=127.0.0.1 to restrict
-    # to localhost only, and YTM_BACKEND_PORT to change the port.
-    host = os.environ.get("YTM_BIND_HOST", "0.0.0.0")
+    # Loopback by default: the phone reaches the player through the on-demand
+    # tunnel, so the API never has to be exposed on the network. Set
+    # YTM_BIND_HOST=0.0.0.0 only for trusted-LAN Party Mode.
+    host = os.environ.get("YTM_BIND_HOST", "127.0.0.1")
     port = int(os.environ.get("YTM_BACKEND_PORT", 5178))
+    # Two players on one port each keep their own state, and then the phone and
+    # the desktop disagree about the song. Refuse to start a second one.
+    if os.environ.get("YTM_ALLOW_SECOND") != "1" and port_in_use(port):
+        print(f"A player is already running on port {port}. Stop it first.", flush=True)
+        raise SystemExit(0)
 
     def stop_tunnel(_signum=None, _frame=None):
         TUNNEL_MANAGER.stop()
@@ -4705,7 +6188,15 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, stop_tunnel)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, stop_tunnel)
-    TUNNEL_MANAGER.start()
+    # A desktop restart must not break a paired phone: bring the public link
+    # and the registry back if phone control was on when the app closed.
+    if REMOTE_ACCESS.enabled:
+        try:
+            TUNNEL_MANAGER.start()
+            _start_registry()
+            print("Phone control restored", flush=True)
+        except Exception as exc:
+            print(f"Could not restore phone control: {exc}", flush=True)
     try:
         app.run(host=host, port=port, debug=False)
     finally:

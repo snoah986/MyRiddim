@@ -10,6 +10,8 @@ Every mutating call returns the (possibly empty) list of playback commands the
 desktop player should execute, in order. The host frontend applies them to its
 existing remote-command handler, so Party Mode needs no second playback path.
 """
+import hashlib
+import hmac
 import secrets
 import threading
 import time
@@ -28,6 +30,11 @@ ROLE_PERMISSIONS = {
 }
 
 ROOM_LIFETIME_SECONDS = 6 * 60 * 60  # rooms die with the host session anyway
+MAX_ROOMS = 24                       # a host never needs more, and it caps memory
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
 
 
 def _now() -> float:
@@ -51,11 +58,12 @@ def _duration_seconds(value) -> float:
 
 
 class PartyGuest:
-    __slots__ = ("id", "name", "role", "joined_at", "last_seen", "last_request_at")
+    __slots__ = ("id", "name", "role", "joined_at", "last_seen", "last_request_at", "token_hash")
 
-    def __init__(self, guest_id: str, name: str) -> None:
+    def __init__(self, guest_id: str, name: str, token_hash: str = "") -> None:
         self.id = guest_id
         self.name = name
+        self.token_hash = token_hash
         self.role = "guest"
         self.joined_at = _now()
         self.last_seen = _now()
@@ -103,9 +111,10 @@ class PartyTrack:
 
 
 class PartyRoom:
-    def __init__(self, code: str, host_name: str) -> None:
+    def __init__(self, code: str, host_name: str, host_hash: str = "") -> None:
         self.code = code
         self.host_name = host_name
+        self.host_hash = host_hash
         self.created_at = _now()
         self.guests: dict[str, PartyGuest] = {}
         self.tracks: dict[str, PartyTrack] = {}
@@ -122,6 +131,13 @@ class PartyRoom:
         self.current_video_id = None
         self.skip_votes: set[str] = set()
         self.lock = threading.RLock()
+
+    # -- auth -------------------------------------------------------------
+    def host_token_ok(self, token: str) -> bool:
+        """Host actions need the token minted at create_room()."""
+        if not self.host_hash or not token:
+            return False
+        return hmac.compare_digest(self.host_hash, _digest(token))
 
     # -- rule helpers -----------------------------------------------------
     def permissions_for(self, guest: PartyGuest) -> set:
@@ -189,18 +205,29 @@ class PartyStore:
         self._lock = threading.RLock()
 
     # -- rooms ------------------------------------------------------------
-    def create_room(self, host_name: str) -> PartyRoom:
+    def create_room(self, host_name: str) -> tuple[PartyRoom, str]:
+        """Mint a room and its host token. The token is returned once and
+        only its hash is kept, so a guest can never read host state."""
         with self._lock:
-            code = "RIDD" + secrets.token_hex(3).upper()  # e.g. RIDD1A2B3C, 6 hex chars
-            room = PartyRoom(code, host_name or "Host")
             self._prune()
+            if len(self._rooms) >= MAX_ROOMS:
+                raise RuntimeError("Too many live party rooms on this player")
+            code = "RIDD" + secrets.token_hex(4).upper()  # 12 chars, 4 bytes of entropy
+            token = secrets.token_urlsafe(32)
+            room = PartyRoom(code, host_name or "Host", _digest(token))
             self._rooms[code] = room
-            return room
+            return room, token
 
     def get_room(self, code: str) -> PartyRoom | None:
         with self._lock:
             normalized = (code or "").upper()
-            room = self._rooms.get(normalized)
+            if not normalized.startswith("RIDD"):
+                return None
+            room = None
+            for known, candidate in self._rooms.items():
+                if hmac.compare_digest(known, normalized):
+                    room = candidate
+                    break
             if room and (_now() - room.created_at) > ROOM_LIFETIME_SECONDS:
                 del self._rooms[normalized]
                 return None
@@ -208,7 +235,12 @@ class PartyStore:
 
     def close_room(self, code: str) -> bool:
         with self._lock:
-            return self._rooms.pop((code or "").upper(), None) is not None
+            normalized = (code or "").upper()
+            for known in list(self._rooms):
+                if hmac.compare_digest(known, normalized):
+                    self._rooms.pop(known, None)
+                    return True
+            return False
 
     def _prune(self) -> None:
         expired = [code for code, room in self._rooms.items()
@@ -218,12 +250,14 @@ class PartyStore:
 
     # -- guests -----------------------------------------------------------
     @staticmethod
-    def join(room: PartyRoom, name: str) -> PartyGuest:
+    def join(room: PartyRoom, name: str) -> tuple[PartyGuest, str]:
+        """Mint a guest and its token; only the token hash is kept."""
         with room.lock:
             name = (name or "").strip()[:24] or "Guest"
-            guest = PartyGuest(secrets.token_hex(8), name)
+            token = secrets.token_urlsafe(24)
+            guest = PartyGuest(secrets.token_hex(8), name, _digest(token))
             room.guests[guest.id] = guest
-            return guest
+            return guest, token
 
     @staticmethod
     def update_settings(room: PartyRoom, updates: dict) -> None:
@@ -269,6 +303,14 @@ class PartyStore:
     def kick(room: PartyRoom, guest_id: str) -> bool:
         with room.lock:
             return room.guests.pop(guest_id, None) is not None
+
+    @staticmethod
+    def guest_token_ok(room: PartyRoom, guest_id: str, token: str) -> bool:
+        """True when the guest token matches the minted guest."""
+        guest = room.guests.get(guest_id or "")
+        if guest is None or not guest.token_hash or not token:
+            return False
+        return hmac.compare_digest(guest.token_hash, _digest(token))
 
     @staticmethod
     def touch(room: PartyRoom, guest_id: str) -> PartyGuest | None:
