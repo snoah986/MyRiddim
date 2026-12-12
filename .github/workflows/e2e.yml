@@ -1,0 +1,61 @@
+name: Browser smoke
+
+# Runs the Playwright smoke against a real backend and a real front end. The
+# test plays a track, which needs YouTube reachable from the runner, so this
+# workflow does not gate a release: it runs on pull requests and on demand.
+on:
+  workflow_dispatch:
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          python -m pip install -r backend/requirements.txt
+          npx playwright install --with-deps chromium
+
+      - name: Start the backend
+        run: |
+          Start-Process -FilePath python -ArgumentList 'backend/app.py' -NoNewWindow
+          for ($i = 0; $i -lt 40; $i++) {
+            try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:5178/api/health | Out-Null; exit 0 } catch { Start-Sleep -Seconds 2 }
+          }
+          Write-Error 'backend did not answer /api/health'
+        shell: pwsh
+
+      - name: Start the dev server
+        run: |
+          Start-Process -FilePath npm -ArgumentList 'run','dev','--','--port','5194','--strictPort' -NoNewWindow
+          for ($i = 0; $i -lt 40; $i++) {
+            try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:5194/ | Out-Null; exit 0 } catch { Start-Sleep -Seconds 2 }
+          }
+          Write-Error 'dev server did not answer'
+        shell: pwsh
+
+      - name: Run the smoke
+        run: npx playwright test
+        env:
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:5194
+
+      - name: Upload the report when a test fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: test-results
+          if-no-files-found: ignore
