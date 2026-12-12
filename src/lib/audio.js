@@ -29,6 +29,36 @@ let gapFilledTrackId = null
 const dataset = { track: null }
 const handlers = { play: [], playing: [], pause: [], timeupdate: [], loadedmetadata: [], ended: [], error: [] }
 
+// --- temporary pause diagnostic -------------------------------------------
+// No DOM access here: every line goes to the logger that App.svelte installs.
+let logger = null
+function log(line) { if (logger) { try { logger(line) } catch { /* diagnostic only */ } } }
+function describe(el) {
+  if (!el) return 'el=-'
+  let ahead = 0
+  try {
+    const b = el.buffered
+    for (let i = 0; i < b.length; i += 1) {
+      if (b.start(i) <= el.currentTime && el.currentTime <= b.end(i)) { ahead = b.end(i) - el.currentTime; break }
+    }
+  } catch { /* buffered is optional */ }
+  const live = isLive(el) ? 1 : 0
+  return `live=${live} paused=${el.paused} rs=${el.readyState} ns=${el.networkState} t=${Number(el.currentTime || 0).toFixed(2)} buf=${ahead.toFixed(1)} fade=${fading ? 1 : 0} gap=${gapFilled ? 1 : 0}`
+}
+let stallTime = -1
+let stallTicks = 0
+setInterval(() => {
+  const el = els[live].el
+  if (!el || el.paused) { stallTime = -1; stallTicks = 0; return }
+  if (Math.abs(el.currentTime - stallTime) < 0.05) {
+    stallTicks += 1
+    if (stallTicks === 3) log(`a-stall ${describe(el)}`)
+  } else {
+    stallTime = el.currentTime
+    stallTicks = 0
+  }
+}, 1000)
+
 const otherOf = which => (which === 'A' ? 'B' : 'A')
 const isLive = el => els[live].el === el
 const emit = type => { for (const fn of handlers[type] || []) fn() }
@@ -36,6 +66,9 @@ const emit = type => { for (const fn of handlers[type] || []) fn() }
 function ensure() {
   if (ctx) return
   ctx = new (window.AudioContext || window.webkitAudioContext)()
+  // A suspended context keeps the element playing but silences it, so a
+  // resume must be visible in the trace as its own event.
+  ctx.addEventListener('statechange', () => log(`a-ctx state=${ctx.state} ${describe(els[live].el)}`))
   master = ctx.createGain()
   master.gain.value = volume
   normGain = ctx.createGain()
@@ -67,9 +100,11 @@ function ensure() {
     gain.connect(master)
     els[key].el = el
     els[key].gain = gain
-    el.addEventListener('play', () => { if (isLive(el)) emit('play') })
-    el.addEventListener('playing', () => { if (isLive(el)) emit('playing') })
-    el.addEventListener('pause', () => { if (isLive(el)) emit('pause') })
+    el.addEventListener('play', () => { log(`a-play deck=${key} ${describe(el)}`); if (isLive(el)) emit('play') })
+    el.addEventListener('playing', () => { log(`a-playing deck=${key} ${describe(el)}`); if (isLive(el)) emit('playing') })
+    el.addEventListener('pause', () => { log(`a-pause deck=${key} ${describe(el)}`); if (isLive(el)) emit('pause') })
+    el.addEventListener('waiting', () => { log(`a-wait deck=${key} ${describe(el)}`); if (isLive(el)) emit('waiting') })
+    el.addEventListener('stalled', () => { log(`a-stalled deck=${key} ${describe(el)}`); if (isLive(el)) emit('stalled') })
     el.addEventListener('timeupdate', onTimeUpdate)
     el.addEventListener('loadedmetadata', () => { if (isLive(el)) emit('loadedmetadata') })
     el.addEventListener('ended', () => {
@@ -80,13 +115,14 @@ function ensure() {
       if (fading && pendingTrackId) { finalizeFade(); return }
       emit('ended')
     })
-    el.addEventListener('error', () => { if (isLive(el)) emit('error') })
+    el.addEventListener('error', () => { log(`a-error deck=${key} ${describe(el)} code=${el.error && el.error.code}`); if (isLive(el)) emit('error') })
   }
 }
 
 // Point the engine at `which` element playing `url` (or keep its current src when url is undefined).
 function resetTo(which, url) {
   ensure()
+  log(`a-reset to=${which} hasUrl=${url !== undefined ? 1 : 0} ${describe(els[live].el)}`)
   if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null }
   fading = false
   pendingSrc = null
@@ -108,6 +144,7 @@ function resetTo(which, url) {
 
 function abortFade() {
   if (!fading) return
+  log(`a-fade-abort ${describe(els[live].el)}`)
   fading = false
   if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null }
   const now = ctx.currentTime
@@ -125,6 +162,7 @@ function abortFade() {
 }
 
 function startFade() {
+  log(`a-fade-start ${describe(els[live].el)}`)
   const outgoing = live
   const incoming = otherOf(outgoing)
   const incomingEl = els[incoming].el
@@ -156,6 +194,7 @@ function startFade() {
 // already-playing track without touching its transport position.
 function finalizeFade() {
   if (!fading) return
+  log(`a-fade-done ${describe(els[live].el)} next=${pendingTrackId || '-'}`)
   fading = false
   if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null }
   const outgoing = live
@@ -256,6 +295,7 @@ function preload(url, trackId = null) {
 // the previous track into the new session.
 function clear() {
   ensure()
+  log(`a-clear ${describe(els[live].el)}`)
   abortFade()
   pendingSrc = null
   pendingTrackId = null
@@ -346,6 +386,8 @@ export const audio = {
   setFade,
   setNormalize,
   getAnalyser() { ensure(); return analyser },
+  setLogger(fn) { logger = fn },
+  describe() { return describe(els[live].el) },
   addEventListener(type, fn) { (handlers[type] = handlers[type] || []).push(fn) },
 }
 

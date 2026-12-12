@@ -48,6 +48,19 @@ export function selectPrevious() {
   })
 }
 
+// Swap the playing track in place (same-song repair) without touching history.
+export function replaceNowPlaying(track) {
+  queue.update(value => ({ ...value, nowPlaying: { ...track } }))
+}
+
+// Swap one upcoming track in place, keeping its queue position.
+export function replaceUpcoming(videoId, track) {
+  queue.update(value => ({
+    ...value,
+    upNext: value.upNext.map(item => (item.videoId === videoId ? { ...track } : item)),
+  }))
+}
+
 export function playUpcoming(track) {
   queue.update(value => ({ ...value, history: value.nowPlaying ? [...value.history, historyEntry(value.nowPlaying)] : value.history, nowPlaying: track, upNext: value.upNext.filter(item => item.videoId !== track.videoId) }))
 }

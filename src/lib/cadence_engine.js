@@ -2,7 +2,7 @@
 // line timestamps; no audio decoding, ML model, or large language data is used.
 const VOWELS = /[aeiouy]+/gi
 
-export function estimateSyllables(word) {
+function estimateSyllables(word) {
   const token = String(word || '').replace(/[^\w']/gu, '')
   if (!token) return 0
   const groups = token.match(VOWELS)?.length || Math.max(1, Math.round(token.length / 3))

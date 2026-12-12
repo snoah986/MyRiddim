@@ -6,8 +6,10 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     port: 5193,
-    cors: true,
-    allowedHosts: true,
+    // The phone remote talks to Flask through the on-demand tunnel, so the dev
+    // server no longer needs to trust foreign Host headers or other origins.
+    cors: false,
+    allowedHosts: ['localhost', '127.0.0.1', 'tauri.localhost'],
     proxy: {
       '/api': 'http://127.0.0.1:5178',
       '/party': 'http://127.0.0.1:5178',
