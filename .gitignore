@@ -62,3 +62,7 @@ Thumbs.db
 
 # --- Logs ---
 *.log
+
+# Playwright output
+/test-results/
+/playwright-report/

@@ -1,5 +1,3 @@
-import { apiFetch } from '../lib/api.js'
-
 const isEntity = value =>
   value &&
   (typeof value === 'object' || typeof value === 'string') &&
@@ -111,36 +109,5 @@ export function openAlbum(album, router) {
     router(`/search?q=${encodeURIComponent(name)}&type=album`)
   } else if (typeof window !== 'undefined') {
     window.location.hash = `#/search?q=${encodeURIComponent(name)}&type=album`
-  }
-}
-
-export async function resolveLiveArtist(params, setEntityData) {
-  if (!params) return
-  const query = params.id ?? params.name ?? ''
-  if (!query) return
-  try {
-    const response = await apiFetch(`/api/artist/resolve?q=${encodeURIComponent(query)}`)
-    const data = await response.json()
-    if (response.ok && data && !data.error) {
-      setEntityData?.({ type: 'artist', data })
-    }
-  } catch {
-    /* live resolve is best-effort */
-  }
-}
-
-export async function resolveLiveAlbum(params, setEntityData) {
-  if (params?.id) {
-    const paramsObj = new URLSearchParams({ title: params.id })
-    const response = await apiFetch(`/api/album/resolve?${paramsObj}`)
-    const data = await response.json()
-    if (response.ok && data && !data.error) setEntityData?.({ type: 'album', data })
-  } else if (params?.title) {
-    const paramsObj = new URLSearchParams()
-    paramsObj.set('title', params.title)
-    if (params.artist) paramsObj.set('artist', params.artist)
-    const response = await apiFetch(`/api/album/resolve?${paramsObj}`)
-    const data = await response.json()
-    if (response.ok && data && !data.error) setEntityData?.({ type: 'album', data })
   }
 }
