@@ -1,4 +1,5 @@
 <script>
+  import { onDestroy, onMount } from 'svelte'
   import TrackContextMenu from './TrackContextMenu.svelte'
   import AudioOutputPicker from './AudioOutputPicker.svelte'
 
@@ -34,6 +35,30 @@
   }
   let moreOpen = false
   let sleepChoice = 30
+  let moreRoot = null
+
+  // The actions menu closes the moment it loses the user's attention: outside
+  // click, Escape, focus leaving the menu, or the bar scrolling away.
+  function closeMore(restoreFocus = false) {
+    if (!moreOpen) return
+    moreOpen = false
+    if (restoreFocus) moreRoot?.querySelector('.more-button')?.focus?.()
+  }
+  function onDocPointerDown(event) {
+    if (moreOpen && moreRoot && !moreRoot.contains(event.target)) closeMore()
+  }
+  function onDocKeydown(event) { if (event.key === 'Escape') closeMore(true) }
+  function onDocScroll() { closeMore() }
+  onMount(() => {
+    window.addEventListener('pointerdown', onDocPointerDown, true)
+    window.addEventListener('keydown', onDocKeydown)
+    window.addEventListener('scroll', onDocScroll, { passive: true, capture: true })
+  })
+  onDestroy(() => {
+    window.removeEventListener('pointerdown', onDocPointerDown, true)
+    window.removeEventListener('keydown', onDocKeydown)
+    window.removeEventListener('scroll', onDocScroll, { capture: true })
+  })
   $: seekPercent = duration > 0 ? Math.min(100, Math.max(0, (Number(currentTime) / Number(duration)) * 100)) : 0
 </script>
 
@@ -60,7 +85,7 @@
       </div>
     </div>
 
-    <div class="transport-actions">
+    <div class="transport-actions" bind:this={moreRoot} on:focusout={(event) => { if (!moreRoot?.contains(event.relatedTarget)) closeMore() }}>
       <label class="volume" aria-label="Volume"><svg viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6l-5 4H4zm12.5-2a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14"></path></svg><input type="range" min="0" max="1" step=".01" value={volume} on:change={onVolume} /></label>
       <AudioOutputPicker compact />
       <button class="icon-button" class:active={false} on:click={onQueue} aria-label="Open playback queue" title="Queue"><svg viewBox="0 0 24 24"><path d="M4 6h12M4 12h16M4 18h9"></path></svg></button>
