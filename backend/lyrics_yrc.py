@@ -6,7 +6,6 @@ lyrics are expanded into approximate word spans using a phonotactic heuristic.
 """
 import re
 from statistics import median
-from urllib.parse import quote_plus
 
 import requests
 
@@ -59,7 +58,9 @@ def parse_yrc(yrc_string):
 def fetch_netease_yrc(clean_title, clean_artist, timeout=3.0):
     """Fetch true millisecond lyric spans from NetEase, or return ``None``.
 
-    Both requests are bounded and all provider errors are deliberately hidden
+    Neither the word timings nor the words themselves are worth anything if they
+    belong to another recording, so a candidate must match this track's title
+    and artist first. Every request is bounded and provider errors stay hidden
     from playback: YRC is an enhancement, never a dependency for lyrics.
     """
     title = _text(clean_title)
@@ -67,27 +68,85 @@ def fetch_netease_yrc(clean_title, clean_artist, timeout=3.0):
     if not title:
         return None
     try:
-        query = quote_plus(f"{artist} {title}")
-        search_url = (
-            "https://music.163.com/api/search/get/web?csrf_token=&"
-            f"s={query}&type=1&offset=0&total=true&limit=1"
+        response = requests.get(
+            "https://music.163.com/api/cloudsearch/pc",
+            # The legacy /api/search/get/web endpoint answers with an encrypted
+            # blob now; cloud search is the shape that still returns songs.
+            params={"s": f"{artist} {title}".strip(), "type": 1, "limit": 6, "offset": 0},
+            timeout=timeout,
+            headers=_NETEASE_HEADERS,
         )
-        response = requests.get(search_url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
         response.raise_for_status()
-        songs = response.json().get("result", {}).get("songs", [])
-        if not songs or not songs[0].get("id"):
-            return None
-        lyric_url = (
-            "https://music.163.com/api/song/lyric?id="
-            f"{songs[0]['id']}&lv=1&kv=1&tv=-1&yv=1"
-        )
-        lyric_response = requests.get(lyric_url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
-        lyric_response.raise_for_status()
-        yrc = lyric_response.json().get("yrc", {}).get("lyric")
-        parsed = parse_yrc(yrc)
-        return parsed or None
+        body = response.json()
+        songs = ((body.get("result") or {}).get("songs") or []) if isinstance(body, dict) else []
     except Exception:
         return None
+    for song in songs:
+        if not isinstance(song, dict) or not song.get("id") or not _song_matches(title, artist, song):
+            continue
+        try:
+            lyric_response = requests.get(
+                "https://music.163.com/api/song/lyric",
+                params={"id": song["id"], "lv": 1, "kv": 1, "tv": -1, "yv": 1},
+                timeout=timeout,
+                headers=_NETEASE_HEADERS,
+            )
+            lyric_response.raise_for_status()
+            payload = lyric_response.json()
+            yrc = (payload.get("yrc") or {}).get("lyric") if isinstance(payload, dict) else None
+        except Exception:
+            continue
+        parsed = [line for line in parse_yrc(yrc) if not _CREDIT_RE.match(line.get("text", ""))]
+        if parsed:
+            return parsed
+    return None
+
+
+_CREDIT_RE = re.compile(
+    r"^\s*(?:作词|作曲|编曲|制作人|混音|母带|录音|监制|词|曲|arranger|composer|lyricist|"
+    r"producer|written by|mixed by|mastered by)\s*[:：]",
+    re.IGNORECASE,
+)
+_NETEASE_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Referer": "https://music.163.com/",
+    "Cookie": "appver=2.0.2",
+}
+
+
+def _match_text(value):
+    text = _text(value).lower()
+    text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)
+    text = re.sub(r"\b(?:feat|ft|featuring|with|remaster(?:ed)?|live|version)\b", " ", text)
+    text = re.sub(r"[^\w]+", " ", text, flags=re.UNICODE)
+    return " ".join(text.replace("_", " ").split())
+
+
+def _similarity(left, right):
+    first, second = _match_text(left), _match_text(right)
+    if not first or not second:
+        return 0.0
+    if first == second:
+        return 1.0
+    try:
+        from rapidfuzz import fuzz
+        return fuzz.token_set_ratio(first, second) / 100.0
+    except Exception:
+        from difflib import SequenceMatcher
+        return SequenceMatcher(None, first, second).ratio()
+
+
+def _song_artist(song):
+    artists = song.get("ar") or song.get("artists") or []
+    return ", ".join(a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name"))
+
+
+def _song_matches(title, artist, song):
+    """Reject covers, remixes and name-farm uploads before fetching timings."""
+    if _similarity(title, song.get("name")) < 0.82:
+        return False
+    artist_name = _song_artist(song)
+    return not (artist and artist_name) or _similarity(artist, artist_name) >= 0.7
 
 
 def _syllables(word):
