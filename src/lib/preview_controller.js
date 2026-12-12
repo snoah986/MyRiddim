@@ -1,3 +1,5 @@
+import { mediaUrl } from './api.js'
+
 export function createHoverPreview({ fetcher, isPlaying }) {
   let timer = null
   let fadeTimer = null
@@ -38,7 +40,7 @@ export function createHoverPreview({ fetcher, isPlaying }) {
       const data = await response.json().catch(() => ({}))
       if (request !== generation || activeId !== id || !response.ok || !data.url) return
 
-      const element = new Audio(data.url)
+      const element = new Audio(mediaUrl(data.url))
       audio = element
       element.volume = isPlaying() ? 0 : 0.42
       element.currentTime = 0
@@ -76,7 +78,7 @@ export function createHoverPreview({ fetcher, isPlaying }) {
       if (request !== generation || activeId !== id) return
       const element = document.createElement('video')
       video = element
-      element.src = `/media/loops/${encodeURIComponent(id)}.mp4`
+      element.src = mediaUrl(`/media/loops/${encodeURIComponent(id)}.mp4`)
       element.muted = true
       element.loop = true
       element.autoplay = true

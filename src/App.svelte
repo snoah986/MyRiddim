@@ -21,7 +21,7 @@
   import TopbarLayout from './layouts/TopbarLayout.svelte'
   import HandheldLayout from './layouts/HandheldLayout.svelte'
   import { audio } from './lib/audio.js'
-  import { apiFetch, apiUrl } from './lib/api.js'
+  import { apiFetch, apiUrl, mediaUrl } from './lib/api.js'
   import { createMixController } from './lib/mix.js'
   import { normalizePlayable, normalizeTrack, trackKey } from './lib/tracks.js'
   import { queue, hydrateQueue, persistQueue, seed, selectNext, selectPrevious, playUpcoming, selectUpcoming, playNext, addToQueue, appendTracks, removeUpcoming, clearUpcoming, clearManualUpcoming, reorderUpcoming, reconcilePartyQueue, toggleShuffle, cycleRepeat, replaceNowPlaying, replaceUpcoming } from './lib/queue.js'
@@ -116,7 +116,6 @@
       remotePublishReason = ''
       lastRemotePublish = Date.now()
       const payload = remotePayload()
-      syncLog(`pub why=${why} track=${trackKey(payload.current_track)} t=${Number(payload.current_time).toFixed(2)} playing=${payload.is_playing} deck=${Number(audio?.currentTime || 0).toFixed(2)} wait=${delay.toFixed(0)}ms`)
       try { await apiFetch('/api/remote/state', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) }) } catch { /* remote control is optional */ }
     }, delay)
   }
@@ -1128,7 +1127,6 @@
     sleepTimerMinutes = Number(minutes) || 0
     if (sleepTimerMinutes > 0) {
       sleepTimerId = setTimeout(() => {
-        syncLog(`sleep-timer fired min=${sleepTimerMinutes}`)
         audio.pause()
         isPlaying = false
         sleepTimerId = null
@@ -1308,10 +1306,8 @@
       return
     }
     try {
-      const reqStart = performance.now()
       const response = await apiFetch(`/api/stream/${encodeURIComponent(streamTrackId)}?quality=${get(settings).quality}`, { signal: abortController.signal })
       if (requestId !== playbackRequest) return
-      syncLog(`req stream track=${streamTrackId} status=${response.status} ms=${Math.round(performance.now() - reqStart)}`)
       const status = response.status
       let data = null
       try { data = await response.json() } catch { data = null }
@@ -1337,7 +1333,9 @@
       }
       // Explicitly halt the previous stream before mounting the new one so the
       // browser never ghosts the old buffer onto the new src.
-      audio.src = data.url
+      // The backend answers with a site-relative path; the packaged app runs
+      // on the Tauri asset origin, so it must point at the backend explicitly.
+      audio.src = mediaUrl(data.url)
       audio.dataset.loadedTrackId = track.videoId
       audio.load()
       if (restoring && restoring.videoId === track.videoId) { audio.currentTime = Math.max(0, restoring.position || 0); restoring = null; isPlaying = false } else {
@@ -1413,7 +1411,7 @@
       const response = await apiFetch(`/api/stream/${nextTrack.videoId}?quality=${get(settings).quality}`)
       const data = await response.json()
       if (data?.gone) { removeUpcoming(nextTrack.videoId); return }
-      if (!data.error && data.url) audio.preload(data.url, nextTrack.videoId)
+      if (!data.error && data.url) audio.preload(mediaUrl(data.url), nextTrack.videoId)
     } catch { /* preloading the next track is best-effort */ }
   }
   async function radioTopup(seedTrack, announce = false) {
@@ -1603,7 +1601,6 @@
   async function createPlaylist() { if (!newTitle.trim()) return; try { const response = await apiFetch('/api/playlist/create', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({title:newTitle, description:newDescription})}); const data = await response.json(); if (!response.ok || data.error) throw Error(data.error); playlists = [{id:data.id, title:newTitle.trim(), count:0, thumbnail:null}, ...playlists]; showCreate = false; newTitle = ''; newDescription = ''; showToast('Playlist created') } catch (error) { showToast('Could not create playlist') } }
   function togglePlay(source = 'tap') {
     if (!audio || !currentTrack) return
-    syncLog(`ui-toggle src=${source} playing=${isPlaying ? 1 : 0} loading=${loadingTrack ? 1 : 0} ${audio.describe()}`)
     pulsePlay()
     // Optimistic, same-tick feedback: swap the icon before the media element
     // reports its handshake, and wake the audio pipeline inside the gesture.
@@ -1730,12 +1727,11 @@
       queue.set(savedQueue)
     }
     window.addEventListener('pagehide', savePlayerState)
-    document.addEventListener('visibilitychange', () => syncLog(`ui-vis hidden=${document.hidden ? 1 : 0} playing=${isPlaying ? 1 : 0} ${audio.describe()}`))
     window.addEventListener('resize', refreshQueueInset)
     window.addEventListener('pointerdown', dismissQueueFromOutside, true)
     wireMediaSession()
     audio.addEventListener('play', () => { isPlaying = true; prepareTheatreMedia(currentTrack); syncPip(); window.__updateMediaSession?.() })
-    audio.addEventListener('pause', () => { syncLog(`app-pause loading=${loadingTrack ? 1 : 0} playing=${isPlaying ? 1 : 0} hidden=${document.hidden ? 1 : 0}`); if (!loadingTrack) isPlaying = false; savePlayerState(); syncPip(); window.__updateMediaSession?.() })
+    audio.addEventListener('pause', () => { if (!loadingTrack) isPlaying = false; savePlayerState(); syncPip(); window.__updateMediaSession?.() })
     audio.addEventListener('timeupdate', () => { currentTime = audio.currentTime; publishRemoteState('timeupdate'); if (currentTime >= 30) recordListen(); const now = Date.now(); if (now - lastPersist > 5000) { lastPersist = now; savePlayerState() } const upcoming = activeQueue.upNext?.[0]; if (upcoming?.videoId && preloadedTrackId !== upcoming.videoId && duration > 0 && duration - currentTime <= crossfadeLead()) { preloadedTrackId = upcoming.videoId; preloadNext() } syncPip(); window.__updateMediaSession?.() })
     audio.addEventListener('loadedmetadata', () => { duration = audio.duration; syncPip(); window.__updateMediaSession?.() })
     audio.addEventListener('ended', () => {
