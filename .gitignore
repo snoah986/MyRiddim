@@ -2,6 +2,9 @@
 browser.json
 oauth.json
 *.cookie
+.env
+.env.*
+!.env.example
 
 # --- Local databases & listening stats ---
 *.db
@@ -11,17 +14,45 @@ oauth.json
 # --- Local runtime state ---
 .freebuff/
 backend/cache/
+backend/*.log
 repomix-output.xml
 __pycache__/
 *.pyc
+*.pyo
 
 # --- Frontend build output ---
 dist/
 node_modules/
 
+# --- Python / PyInstaller build output ---
+build/
+dist-sidecar/
+*.pyz
+*.spec.bak
+
 # --- Tauri / Rust build output ---
 src-tauri/target/
 src-tauri/gen/
+src-tauri/backend-stage/
+
+# --- Sidecar binaries (built by scripts/build_sidecar.py, never committed) ---
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+
+# --- Installer and archive artefacts ---
+*.exe
+*.msi
+*.dmg
+*.app
+*.deb
+*.AppImage
+*.zip
+*.tar.gz
+!.github/workflows/*.exe
+
+# --- Partial downloads (yt-dlp, loop clips, updates) ---
+*.part
+*.download
 
 # --- Editor / OS noise ---
 .vscode/
@@ -30,8 +61,4 @@ src-tauri/gen/
 Thumbs.db
 
 # --- Logs ---
-*.logbuild/
-dist/
-src-tauri/target/
-src-tauri/binaries/*
-!src-tauri/binaries/.gitkeep
+*.log

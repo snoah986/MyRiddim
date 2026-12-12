@@ -1,6 +1,6 @@
 # Dependency Audit and Update Plan
 
-**Audit date:** 2026-09-06  
+**Audit date:** 2026-09-06 (npm versions re-checked 2026-12-11)  
 **Scope:** manifests, lockfiles, CI workflows, and local dependency tooling.  
 **Policy:** do not upgrade a dependency in this report without a separate reviewed update change.
 
@@ -20,14 +20,14 @@ No monorepo workspace or package-manager workspace was detected.
 
 ```text
 Frontend / build
-├── @sveltejs/vite-plugin-svelte 7.3.0
+├── @sveltejs/vite-plugin-svelte 7.3.1
 ├── svelte 5.57.0
-├── vite 8.2.2
+├── vite 8.3.5
 ├── qrcode 1.5.4
-├── @tauri-apps/api 2.11.1
+├── @tauri-apps/api 2.12.4
 ├── @tauri-apps/plugin-process 2.3.1
-├── @tauri-apps/plugin-updater 2.11.0
-└── @tauri-apps/cli 2.11.4 [development]
+├── @tauri-apps/plugin-updater 2.14.1
+└── @tauri-apps/cli 2.12.4 [development]
 │
 ├── package-lock.json transitive graph
 └── npm registry / Vite build

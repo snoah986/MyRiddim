@@ -1,49 +1,77 @@
-﻿name: Cloud Build EXE
+name: Build
+
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
+  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-windows:
-    runs-on: windows-latest
+  check:
+    name: Tests and build
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
         with:
-          python-version: '3.12'
+          fetch-depth: 1
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'npm'
+          node-version: 22
+          cache: npm
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
 
-      - name: Freeze Python Backend Sidecar
-        shell: pwsh
+      - name: Install dependencies
         run: |
-          pip install -r backend/requirements.txt pyinstaller
-          pyinstaller --noconfirm --onefile --windowed --name "ytm-backend-x86_64-pc-windows-msvc" backend/app.py
-          New-Item -ItemType Directory -Force -Path "src-tauri/binaries"
-          Copy-Item "dist/ytm-backend-x86_64-pc-windows-msvc.exe" "src-tauri/binaries/ytm-backend-x86_64-pc-windows-msvc.exe"
+          npm ci
+          python -m pip install --disable-pip-version-check -r backend/requirements.txt pytest
 
-      - name: Install Node Dependencies
-        run: npm install
+      - name: Backend tests
+        run: |
+          if [ -d tests ] || [ -f pytest.ini ] || [ -f pyproject.toml ]; then
+            python -m pytest -q
+          else
+            echo "No pytest suite yet."
+          fi
 
-      # CI has no TAURI_SIGNING_PRIVATE_KEY, and createUpdaterArtifacts: true
-      # makes the bundler sign updater artifacts (signing fails without a key).
-      # The overlay disables just that for this unsigned installer build.
-      - name: Build Tauri App
-        run: npm run tauri build -- --config src-tauri/tauri.ci.conf.json --bundles nsis
+      - name: Front-end tests
+        run: npm run test --if-present
 
-      - name: Upload Finished EXE
-        uses: actions/upload-artifact@v4
+      - name: Front-end build
+        run: npm run build
+
+  guard:
+    name: Repository guard (size and binary artefacts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: myriddim-installer
-          path: src-tauri/target/release/bundle/nsis/*.exe
+          fetch-depth: 1
+
+      - name: Reject tracked executables and bytecode archives
+        run: |
+          bad=$(git ls-files -- '*.exe' '*.pyz' '*.msi' '*.dmg' '*.AppImage')
+          if [ -n "$bad" ]; then
+            echo "::error::Tracked binary artefacts must not be committed:"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: Reject files larger than 5 MB
+        run: |
+          fail=0
+          while IFS= read -r -d '' file; do
+            size=$(stat -c%s "$file")
+            if [ "$size" -gt 5242880 ]; then
+              echo "::error file=$file::Tracked file is $size bytes (limit 5 MB)"
+              fail=1
+            fi
+          done < <(git ls-files -z)
+          exit $fail

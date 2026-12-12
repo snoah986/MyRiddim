@@ -1,58 +1,85 @@
-# Security, Privacy, and Dependency Management
+# Security and privacy
 
-## Dependency security policy
+riddim is a local-first player. The Flask backend runs on `127.0.0.1:5178` on your
+machine, keeps your session and cache there, and talks to the internet only for the
+reasons listed below. There is no analytics, no crash reporting and no telemetry.
 
-- Keep `package-lock.json` and `src-tauri/Cargo.lock` under version control.
-- Treat unpinned Python requirements as a reproducibility gap; CI must run `pip-audit` until a Python lock strategy is added.
-- Dependabot opens weekly updates for npm, Python, Cargo, and GitHub Actions.
-- The dependency audit workflow runs npm audit, pip-audit, cargo-audit, Python compilation, Rust compilation, and the frontend build on relevant changes.
-- Only semver patch Dependabot updates are eligible for auto-merge, and branch protection must require the audit workflow.
-- Major and minor updates require human review and a migration note.
+## What leaves the machine
 
-## Vulnerability response
+| Destination | When | What is sent | Can you turn it off |
+| --- | --- | --- | --- |
+| YouTube Music (`music.youtube.com`, `*.googleusercontent.com`) | Playing, searching, browsing, library sync | Your signed-in request, the search text or track id | No — it is the music source |
+| YouTube watch history (scrobbling) | Only when you turn on **Report plays to YouTube Music** | The track id, through your own YouTube session | Yes — off by default |
+| LRCLIB, NetEase, SponsorBlock | When lyrics or sponsor segments are fetched | Track title, artist, duration | Lyrics can be left to the built-in timed text |
+| SoundCloud | Only if you configure it and search the SoundCloud source | Your search text | Yes — unconfigured by default; the app shows "not set up" |
+| Your own phone, through the pairing code | Only while phone control is on | Playback state, queue, commands | Yes — turn phone control off, or lock it in Settings |
+| GitHub Releases | Only in a source checkout, when you press **Check for updates** | No data; runs `git fetch`/`git pull --ff-only` | Yes — do not press it |
 
-1. Record the package, affected version, advisory URL, CVE/GHSA, CVSS score, exploit status, and whether the package is direct or transitive.
-2. Confirm exposure in this application and identify the affected route, desktop surface, or build artifact.
-3. Prioritize:
-   - Critical or High CVSS, exploited issues, and zero-days: immediate response.
-   - Medium CVSS or security-relevant deprecations: remediate within 48 hours.
-   - Low severity and non-production dev tooling: schedule with the next compatible batch.
-4. Prefer the smallest compatible patch. If a major upgrade is required, isolate it in a dedicated branch and document the migration.
-5. Run the full dependency workflow, `npm run build`, Python compilation, and `cargo check --locked` where applicable.
-6. Record the resolution, accepted risk, or temporary pin with an owner and review date.
+Nothing else is sent. Images, audio and covers are fetched from the provider and
+cached locally; they are not proxied through any server we run.
 
-The current local audit reported zero high-or-higher npm vulnerabilities. Python and Rust results are intentionally pending CI scanner execution because those scanners were not installed locally during the audit.
+## Scrobbling is opt-in
 
-## Privacy boundaries
+Writes to your YouTube Music history are **off by default**. Settings → Playback →
+**Report plays to YouTube Music** turns them on, and the help text says that the
+track id is sent to Google through your session. Turning it off stops the request
+immediately; nothing is queued.
 
-This project handles YouTube session credentials, listening history, media cache, LAN invites, and optional remote controls. Dependency updates must not:
+Local listening statistics (`/api/track/listen`, `/api/stats/event`) stay in
+`stats.db` on this machine and are never uploaded.
 
-- add telemetry or remote logging without an explicit product decision;
-- send `browser.json`, `oauth.json`, stats databases, invite tokens, or raw provider URLs to third-party services;
-- expand the default backend bind beyond localhost;
-- introduce packages that upload source, credentials, or usage data during install or runtime.
+## Cache and local data
 
-Review install scripts, new network clients, permissions, and Tauri capabilities in every dependency PR.
+- Windows: `%APPDATA%\ytm-player\`; macOS/Linux: `~/.config/ytm-player/`.
+- `browser.json` / `oauth.json`: your YouTube session. Never commit them.
+- `stats.db`: listening events and features. Local only.
+- `backend/cache/`: downloaded audio, video and backdrop loops. Bounded by the cache
+  settings. This folder is **never** part of an installer (the build stages a clean
+  copy with `scripts/stage_backend.py`).
+- `remote_device.json`: device id, a hashed device seed and hashed paired tokens. No
+  plaintext secret and no plaintext pairing code are stored.
 
-## CVE tracking record
+Deleting the data directory removes every credential, statistic and cached file.
 
-Use this record format in the dependency PR or issue:
+## Pairing and the phone
 
-```text
-Package:
-Ecosystem:
-Current resolved version:
-Affected range:
-CVE/GHSA:
-CVSS / exploit status:
-Direct or transitive:
-Application impact:
-Fixed version:
-Validation:
-Rollback version:
-Owner / review date:
-```
+Pairing is deliberate and short-lived:
 
-## Reporting
+- The desktop shows a pairing code only while phone control is on.
+- The code expires after **10 minutes** and is burned after **5 wrong attempts**.
+  Only a hash of the code is stored, and `Settings → Phone` mints a new one on
+  request.
+- A paired phone receives a token; only a hash of it is stored on the desktop.
+- The resume secret rotates every 24 hours (the previous 24-hour window still works,
+  so a paired phone reconnects without a new code).
+- **Lock phone access** in Settings drops every paired phone and rotates the secret.
+- `/api/search` and `/api/lyrics` require the paired device token; they are not part
+  of the public surface any more.
 
-Do not publish credentials, raw YouTube headers, stream URLs, LAN invite tokens, or private stats in issues, logs, screenshots, or dependency reports. Report suspected supply-chain compromise privately to the repository owner with sanitized reproduction details.
+## Party rooms
+
+- A room code is 12 characters (`RIDD` plus 8 hex characters) and lives on the host
+  machine only. Rooms end with the host session, after 6 hours, or when the host ends
+  them.
+- Host actions (close, kick, role, settings, approve, reject, mark played) need the
+  host token that `/api/party/create` returns once. Without it the request is refused
+  with 403.
+- `/api/party/create` is local-only and limited to 24 live rooms.
+
+## The desktop shell
+
+- The Tauri window runs with a Content-Security-Policy: scripts only from the app
+  itself, media and API calls only to `127.0.0.1:5178` / `localhost:5178`, images also
+  from YouTube image hosts.
+- The shell has no permission to run or spawn programs; it starts the bundled
+  backend itself and reads the backend script from the resource directory (the
+  working directory is used only in a debug build).
+- The auto-updater is removed. Packaged builds install updates by running a newer
+  installer, so there is no unsignable update channel. The Settings check button
+  hides itself in a packaged build.
+
+## Reporting a problem
+
+Open an issue at <https://github.com/snoah986/MyRiddim/issues> without credentials,
+tokens or personal library data. For anything that looks exploitable, write to the
+repository owner privately instead of filing a public issue.

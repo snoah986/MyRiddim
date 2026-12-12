@@ -27,12 +27,13 @@ Use the setup screen for authentication. Never paste credentials into issues, lo
 
 ## Validation
 
-The repository currently defines no test or lint script in `package.json`. Run the available checks before opening a change:
+Run the checks the repository already defines before opening a change (the scripts are in `package.json`; the security baseline is in `SECURITY.md`):
 
 ```bash
 npm run build
-python -m py_compile backend/app.py backend/lyrics_yrc.py
-node --check party-relay/worker.js
+python -m py_compile backend/app.py backend/lyrics_yrc.py backend/party.py backend/remote_access.py
+python -m pytest backend/tests -q
+node --check web/worker.js
 git diff --check
 ```
 

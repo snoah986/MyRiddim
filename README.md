@@ -12,7 +12,7 @@ A local-first YouTube Music desktop client: Svelte UI, a Flask/ytmusicapi bridge
 
 - **OLED Theatre Mode** — centered album art/video stage, sampled artwork mesh, synced lyrics, queue drawer, cinema fade, and crossfade-aware playback.
 - **Discovery** — YouTube Music shelves, related-artist exploration, Fresh Discoveries, and one-tap Start Mix.
-- **Party Jukebox** — host rooms, guest requests, voting, moderation, quotas, cooldowns, mobile guest UI, and a draft Cloudflare relay.
+- **Party Jukebox** — host rooms, guest requests, voting, moderation, quotas and cooldowns, with host actions protected by a room token.
 - **Smart sync** — LRCLIB-first lyrics, YTM fallback, video intro offsets, manual calibration, YRC syllable timing, and a model-free cadence fallback.
 - **Local-first playback** — SQLite listening data, a bounded audio cache, same-origin stream proxying, Media Session controls, and dual-deck crossfade.
 - **Desktop shell** — frameless Tauri window, custom controls, tray menu, backend sidecar contract, and window-state persistence wiring.
@@ -96,9 +96,13 @@ npm run tauri dev
 npm run tauri build
 ```
 
-`scripts/build_sidecar.py` names the sidecar for the machine it runs on (`ytm-backend-aarch64-apple-darwin` on Apple Silicon, `ytm-backend-x86_64-apple-darwin` on Intel Macs, `ytm-backend-x86_64-pc-windows-msvc.exe` on Windows). `src-tauri/tauri.conf.json` disables native decorations, points Tauri at the Vite frontend, declares `binaries/ytm-backend` as an external binary, and includes the backend resource. `src-tauri/src/lib.rs` first attempts the sidecar and then falls back to `python backend/app.py` in a source checkout.
+`scripts/build_sidecar.py` names the sidecar for the machine it runs on (`ytm-backend-aarch64-apple-darwin` on Apple Silicon, `ytm-backend-x86_64-apple-darwin` on Intel Macs, `ytm-backend-x86_64-pc-windows-msvc.exe` on Windows). `src-tauri/tauri.conf.json` disables native decorations, points Tauri at the Vite frontend, declares `binaries/ytm-backend` as an external binary, and sets a Content-Security-Policy. `src-tauri/src/lib.rs` first attempts the sidecar and then falls back to the bundled backend script.
 
-`.github/workflows/tauri.yml` builds the desktop app on Windows, macOS (`macos-latest`, arm64), and Linux on tag pushes, and the `build.yml` workflow produces the Windows NSIS installer. Inspect the audit before relying on these for a release: they build unsigned bundles, and the updater endpoint in `src-tauri/tauri.conf.json` points at the GitHub releases feed for `snoah986/MyRiddim`.
+The bundle runs `npm run stage:backend` (`scripts/stage_backend.py`) before it copies resources, so `backend/cache` — downloads, loops and databases — never ships in an installer. `src-tauri/backend-stage` is ignored by git.
+
+The auto-updater is removed: there is no signed updater key in this build, so packaged installs update by running a newer installer, and the Settings check button hides itself in a packaged build. Source checkouts keep the local Git bridge, which is local-only and needs a one-time nonce. See [SECURITY.md](SECURITY.md) and [docs/SECURITY_AND_PRIVACY.md](docs/SECURITY_AND_PRIVACY.md).
+
+`.github/workflows/build.yml` is the CI workflow (build plus a guard that rejects tracked binaries and files over 5 MB), and `.github/workflows/release.yml` builds the Windows NSIS installer on tag pushes. `docs/RELEASE_BUILD.md` lists the artefact names.
 
 ## Configuration
 
@@ -110,7 +114,7 @@ npm run tauri build
 | `YTM_DATA_DIR` | platform user config directory | `backend/app.py` | Override the directory for `browser.json`, `oauth.json`, `stats.db`, settings, library cache, and audio cache. |
 | `PYTHONUNBUFFERED` | unset | Tauri sidecar launcher | Set to `1` by the Rust shell for readable sidecar logs. |
 
-`PARTY_RELAY_URL` is not currently consumed by the runtime; the relay source is a separate deployment draft and should not be documented as an active configuration path until hybrid routing is wired.
+There is no relay service: party rooms live on the host machine and guest traffic reaches it over the LAN or your own tunnel. The old Cloudflare relay draft was deleted.
 
 ## Data and privacy
 
@@ -139,18 +143,18 @@ src/lib/cadence_engine.js      Browser-side model-free cadence fallback
 src/pages/TheatreMode.svelte   Theatre stage, lyrics, queue drawer, video mode
 src/components/KaraokeLyrics.svelte  rAF-driven syllable rendering
 src-tauri/src/lib.rs           Tauri process, tray, and window-state lifecycle
-party-relay/                   Cloudflare Durable Object relay draft
 scripts/build_sidecar.py       PyInstaller sidecar helper
 ```
 
 ## Verification
 
-The package defines only `dev`, `build`, `preview`, and `tauri`; it does not define a JavaScript linter or test script. The minimum local checks are:
+The scripts live in `package.json` (`dev`, `build`, `preview`, `tauri`, `stage:backend`, and the test scripts). The minimum local checks are:
 
 ```bash
 npm run build
-python -m py_compile backend/app.py backend/lyrics_yrc.py
-node --check party-relay/worker.js
+python -m py_compile backend/app.py backend/lyrics_yrc.py backend/party.py backend/remote_access.py
+node --check web/worker.js
+python -m pytest backend/tests -q
 git diff --check
 ```
 
@@ -158,8 +162,8 @@ For provider-dependent behavior, use isolated Flask test-client probes with mock
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a change. Security and architecture findings are tracked in [AUDIT_AND_RECOMMENDATIONS.md](AUDIT_AND_RECOMMENDATIONS.md). Release history is in [CHANGELOG.md](CHANGELOG.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a change. The security baseline is recorded item by item in [SECURITY.md](SECURITY.md), what leaves the machine is in [docs/SECURITY_AND_PRIVACY.md](docs/SECURITY_AND_PRIVACY.md), and older findings are in [AUDIT_AND_RECOMMENDATIONS.md](AUDIT_AND_RECOMMENDATIONS.md). Release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-No project license has been declared yet. Treat the repository as all-rights-reserved until a license is added.
+MIT — see [LICENSE.md](LICENSE.md).

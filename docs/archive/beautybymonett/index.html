@@ -1,0 +1,790 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>beautybymonett — luxury teeth whitening</title>
+<meta name="description" content="beautybymonett is a private teeth whitening studio by Monet. Up to eight shades brighter in a single session, with zero-sensitivity aftercare." />
+<meta name="theme-color" content="#f6f0e9" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;1,300;1,400&family=Inter:wght@300;400;500&display=swap" rel="stylesheet" />
+
+<!--
+  ─────────────────────────────────────────────────────────────
+  EDIT ME  (all in one place, search for the word PLACEHOLDER)
+  · Photos: replace the .frame and .shot blocks with <img> tags
+  · Prices: sample figures — set Monet's real pricing
+  · Links: Instagram handle, email, phone, booking link
+  ─────────────────────────────────────────────────────────────
+-->
+
+<style>
+  :root{
+    --ink:#151110;
+    --ink-soft:#43382f;
+    --muted:#7d7168;
+    --ivory:#fdfbf7;
+    --cream:#f6f0e9;
+    --blush:#ecdfd6;
+    --line:rgba(21,17,16,.13);
+    --gold:#bd9a6b;
+    --gold-soft:#e6d3b4;
+    --serif:"Cormorant Garamond", Georgia, "Times New Roman", serif;
+    --sans:"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --pad:clamp(1.25rem, 5vw, 5.5rem);
+    --ease:cubic-bezier(.22,.72,.2,1);
+  }
+
+  *,*::before,*::after{box-sizing:border-box;}
+  html{scroll-behavior:smooth;}
+  body{
+    margin:0;
+    background:var(--ivory);
+    color:var(--ink);
+    font-family:var(--sans);
+    font-weight:300;
+    font-size:clamp(.95rem, .3vw + .9rem, 1.02rem);
+    line-height:1.65;
+    -webkit-font-smoothing:antialiased;
+    overflow-x:hidden;
+  }
+  img{max-width:100%; display:block;}
+  a{color:inherit; text-decoration:none;}
+  ::selection{background:var(--gold-soft); color:var(--ink);}
+
+  h1,h2,h3{font-family:var(--serif); font-weight:300; line-height:1.04; letter-spacing:-.015em; margin:0;}
+  h1{font-size:clamp(2.9rem, 6.6vw, 6rem);}
+  h2{font-size:clamp(2.1rem, 4.4vw, 3.7rem);}
+  h3{font-size:clamp(1.35rem, 2vw, 1.6rem); letter-spacing:0;}
+  em{font-style:italic; color:var(--gold);}
+  p{margin:0;}
+
+  .eyebrow{
+    font-size:.66rem; letter-spacing:.34em; text-transform:uppercase;
+    font-weight:400; color:var(--muted);
+  }
+  .wrap{max-width:1320px; margin-inline:auto; padding-inline:var(--pad);}
+  .lede{color:var(--ink-soft); max-width:46ch;}
+  .gold-line{width:46px; height:1px; background:var(--gold); display:block;}
+
+  /* ── buttons ───────────────────────────────────────────── */
+  .btn{
+    --bg:var(--ink); --fg:var(--ivory);
+    display:inline-flex; align-items:center; gap:.6rem;
+    font-family:var(--sans); font-size:.74rem; font-weight:500;
+    letter-spacing:.16em; text-transform:uppercase;
+    padding:1.05rem 1.9rem; border:1px solid var(--bg);
+    background:var(--bg); color:var(--fg); border-radius:999px;
+    transition:transform .45s var(--ease), background .35s, color .35s, border-color .35s;
+    cursor:pointer;
+  }
+  .btn:hover{transform:translateY(-2px);}
+  .btn--ghost{--bg:transparent; --fg:var(--ink); border-color:var(--line);}
+  .btn--ghost:hover{border-color:var(--ink); background:rgba(21,17,16,.04);}
+  .btn--light{--bg:var(--ivory); --fg:var(--ink); border-color:var(--ivory);}
+  .btn--light:hover{background:var(--gold-soft); border-color:var(--gold-soft);}
+  .btn .arrow{transition:transform .45s var(--ease);}
+  .btn:hover .arrow{transform:translateX(4px);}
+  :focus-visible{outline:1px solid var(--gold); outline-offset:4px;}
+
+  /* ── nav ───────────────────────────────────────────────── */
+  .nav{
+    position:sticky; top:0; z-index:50;
+    backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
+    background:rgba(253,251,247,.78);
+    border-bottom:1px solid transparent;
+    transition:border-color .4s, background .4s;
+  }
+  .nav.is-stuck{border-bottom-color:var(--line);}
+  .nav__inner{
+    display:flex; align-items:center; justify-content:space-between;
+    gap:2rem; height:76px;
+  }
+  .brand{display:flex; align-items:center; gap:.7rem; flex-shrink:0;}
+  .brand__mark{
+    width:34px; height:34px; border-radius:50%;
+    border:1px solid var(--gold);
+    display:grid; place-items:center;
+    font-family:var(--serif); font-size:1rem; letter-spacing:0;
+    color:var(--gold); padding-bottom:2px;
+  }
+  .brand__word{
+    font-family:var(--serif); font-size:1.16rem; letter-spacing:.06em;
+  }
+  .brand__word span{color:var(--gold); font-style:italic;}
+  .nav__links{display:flex; align-items:center; gap:2.1rem;}
+  .nav__links a{
+    font-size:.7rem; letter-spacing:.2em; text-transform:uppercase;
+    color:var(--ink-soft); position:relative; padding-block:.4rem;
+    transition:color .3s;
+  }
+  .nav__links a::after{
+    content:""; position:absolute; left:0; bottom:0; height:1px; width:0;
+    background:var(--gold); transition:width .4s var(--ease);
+  }
+  .nav__links a:hover{color:var(--ink);}
+  .nav__links a:hover::after{width:100%;}
+  .nav__cta{display:flex; align-items:center; gap:.9rem;}
+  .nav__cta .btn{padding:.78rem 1.35rem; font-size:.66rem;}
+  .burger{
+    display:none; width:42px; height:42px; border:1px solid var(--line);
+    background:none; border-radius:50%; cursor:pointer;
+    align-items:center; justify-content:center; flex-direction:column; gap:4px;
+  }
+  .burger span{display:block; width:15px; height:1px; background:var(--ink); transition:transform .35s var(--ease), opacity .2s;}
+  .burger[aria-expanded="true"] span:nth-child(1){transform:translateY(2.5px) rotate(45deg);}
+  .burger[aria-expanded="true"] span:nth-child(2){transform:translateY(-2.5px) rotate(-45deg);}
+  .mobile-menu{
+    display:none; border-top:1px solid var(--line);
+    background:var(--ivory); padding:1.2rem var(--pad) 2rem;
+  }
+  .mobile-menu.is-open{display:block;}
+  .mobile-menu a{
+    display:block; padding:.85rem 0; border-bottom:1px solid var(--line);
+    font-family:var(--serif); font-size:1.3rem;
+  }
+  .mobile-menu .btn{margin-top:1.4rem; width:100%; justify-content:center;}
+
+  /* ── hero ──────────────────────────────────────────────── */
+  .hero{
+    position:relative; overflow:hidden;
+    padding-block:clamp(2.5rem, 5vw, 4.5rem) clamp(3rem, 6vw, 6rem);
+  }
+  .hero::before{
+    content:""; position:absolute; inset:-20% -10% auto auto;
+    width:min(760px, 80vw); aspect-ratio:1; border-radius:50%;
+    background:radial-gradient(circle at 50% 50%, rgba(236,223,214,.85), rgba(246,240,233,0) 68%);
+    pointer-events:none;
+  }
+  .hero__grid{
+    display:grid; grid-template-columns:1.02fr .98fr;
+    gap:clamp(2rem, 5vw, 5rem); align-items:center;
+  }
+  .hero__text{position:relative; z-index:2;}
+  .hero__badge{
+    display:inline-flex; align-items:center; gap:.6rem;
+    border:1px solid var(--line); border-radius:999px;
+    padding:.5rem .95rem; margin-bottom:1.9rem;
+    font-size:.62rem; letter-spacing:.24em; text-transform:uppercase;
+    color:var(--ink-soft);
+  }
+  .dot{width:5px; height:5px; border-radius:50%; background:var(--gold); box-shadow:0 0 0 3px rgba(189,154,107,.18);}
+  .hero h1{margin-bottom:1.5rem;}
+  .hero h1 em{display:inline-block;}
+  .hero__sub{font-size:clamp(1rem, .4vw + .92rem, 1.1rem); max-width:44ch; color:var(--ink-soft);}
+  .hero__actions{display:flex; flex-wrap:wrap; gap:.8rem; margin-top:2.4rem;}
+  .hero__note{
+    margin-top:1.7rem; font-size:.68rem; letter-spacing:.16em;
+    text-transform:uppercase; color:var(--muted);
+  }
+
+  /* arch portrait */
+  .frame{
+    position:relative;
+    width:100%; max-width:470px; margin-inline:auto;
+    aspect-ratio:4/5;
+    border-radius:260px 260px 16px 16px;
+    background:
+      radial-gradient(120% 80% at 30% 12%, rgba(255,255,255,.95), rgba(255,255,255,0) 55%),
+      linear-gradient(165deg, #efe2d6 0%, #e2cdbb 45%, #c9ab90 100%);
+    box-shadow:0 40px 80px -50px rgba(60,40,25,.55), inset 0 0 0 1px rgba(255,255,255,.5);
+    display:grid; place-items:center;
+    overflow:hidden;
+  }
+  .frame::after{
+    content:""; position:absolute; inset:14px;
+    border:1px solid rgba(255,255,255,.55);
+    border-radius:246px 246px 10px 10px;
+    pointer-events:none;
+  }
+  .frame__mono{
+    font-family:var(--serif); font-style:italic;
+    font-size:clamp(3rem, 7vw, 4.6rem); color:rgba(255,255,255,.86);
+    letter-spacing:.02em; padding-bottom:.2em;
+    text-shadow:0 2px 30px rgba(90,60,35,.25);
+  }
+  .frame__tag{
+    position:absolute; bottom:1.5rem; left:0; right:0; text-align:center;
+    font-size:.56rem; letter-spacing:.32em; text-transform:uppercase;
+    color:rgba(70,45,28,.5);
+  }
+  .chip{
+    position:absolute; z-index:3;
+    background:rgba(253,251,247,.92);
+    backdrop-filter:blur(8px);
+    border:1px solid rgba(255,255,255,.7);
+    border-radius:14px; padding:.8rem 1.1rem;
+    box-shadow:0 18px 40px -26px rgba(60,40,25,.6);
+  }
+  .chip__num{font-family:var(--serif); font-size:1.4rem; line-height:1; display:block;}
+  .chip__lbl{font-size:.55rem; letter-spacing:.2em; text-transform:uppercase; color:var(--muted);}
+  .chip--a{top:14%; left:max(-1.6rem, -3vw);}
+  .chip--b{bottom:16%; right:max(-1.2rem, -2.5vw);}
+  .hero__visual{position:relative; z-index:1;}
+
+  /* ── marquee ───────────────────────────────────────────── */
+  .marquee{
+    background:var(--ink); color:var(--cream);
+    padding-block:1.05rem; overflow:hidden; display:flex;
+  }
+  .marquee__track{
+    display:flex; gap:2.6rem; flex-shrink:0; align-items:center;
+    animation:slide 34s linear infinite;
+    padding-right:2.6rem;
+  }
+  .marquee span{
+    font-size:.66rem; letter-spacing:.34em; text-transform:uppercase;
+    white-space:nowrap; opacity:.82;
+  }
+  .marquee i{color:var(--gold); font-style:normal; font-size:.8rem;}
+  @keyframes slide{to{transform:translateX(-100%);}}
+
+  /* ── stats ─────────────────────────────────────────────── */
+  .stats{border-bottom:1px solid var(--line);}
+  .stats__grid{
+    display:grid; grid-template-columns:repeat(3, 1fr);
+    padding-block:clamp(2.2rem, 4vw, 3.2rem);
+  }
+  .stat{padding-inline:clamp(0rem, 2vw, 2rem); text-align:center;}
+  .stat + .stat{border-left:1px solid var(--line);}
+  .stat__num{
+    font-family:var(--serif); font-size:clamp(1.9rem, 3.4vw, 2.9rem);
+    line-height:1; display:block; margin-bottom:.5rem;
+  }
+  .stat__lbl{font-size:.62rem; letter-spacing:.24em; text-transform:uppercase; color:var(--muted);}
+
+  /* ── sections ──────────────────────────────────────────── */
+  section{position:relative;}
+  .band{padding-block:clamp(4rem, 9vw, 8rem);}
+  .band--cream{background:var(--cream);}
+  .head{max-width:56ch; margin-bottom:clamp(2.4rem, 4vw, 3.8rem);}
+  .head h2{margin-block:1.1rem .95rem;}
+  .head p{color:var(--ink-soft);}
+  .head--split{
+    display:flex; flex-wrap:wrap; align-items:flex-end;
+    justify-content:space-between; gap:1.6rem; max-width:none;
+  }
+  .head--split > div{max-width:52ch;}
+
+  /* services */
+  .services{display:grid; grid-template-columns:repeat(2, 1fr); gap:1px; background:var(--line); border:1px solid var(--line);}
+  .service{
+    background:var(--ivory); padding:clamp(1.7rem, 3vw, 2.9rem);
+    display:flex; flex-direction:column; gap:1rem; position:relative;
+    transition:background .5s var(--ease);
+  }
+  .band--cream .service{background:var(--cream);}
+  .service:hover{background:var(--ivory);}
+  .service__top{display:flex; align-items:baseline; justify-content:space-between; gap:1rem;}
+  .service__no{font-size:.62rem; letter-spacing:.22em; color:var(--gold);}
+  .service__price{font-size:.72rem; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); white-space:nowrap;}
+  .service p{color:var(--ink-soft); font-size:.94rem; max-width:34ch;}
+  .service__meta{
+    margin-top:auto; padding-top:1.1rem; border-top:1px solid var(--line);
+    display:flex; gap:1.2rem; flex-wrap:wrap;
+    font-size:.6rem; letter-spacing:.2em; text-transform:uppercase; color:var(--muted);
+  }
+  .service__meta span{display:inline-flex; align-items:center; gap:.45rem;}
+  .service__meta span::before{content:""; width:4px; height:4px; border-radius:50%; background:var(--gold);}
+  .services__foot{
+    margin-top:1.6rem; display:flex; flex-wrap:wrap; gap:1rem;
+    align-items:center; justify-content:space-between;
+    font-size:.72rem; letter-spacing:.1em; color:var(--muted);
+  }
+
+  /* about */
+  .about__grid{
+    display:grid; grid-template-columns:.92fr 1.08fr;
+    gap:clamp(2rem, 5vw, 5.5rem); align-items:center;
+  }
+  .about__visual{position:relative;}
+  .about__frame{
+    aspect-ratio:5/6; border-radius:12px; overflow:hidden;
+    background:linear-gradient(200deg, #e8d8c9, #c9a688 60%, #a9835f);
+    box-shadow:0 40px 70px -50px rgba(60,40,25,.6);
+    display:grid; place-items:center; position:relative;
+  }
+  .about__frame::before{
+    content:""; position:absolute; inset:0;
+    background:radial-gradient(80% 60% at 30% 20%, rgba(255,255,255,.55), rgba(255,255,255,0) 60%);
+  }
+  .about__frame span{
+    font-family:var(--serif); font-style:italic; font-size:clamp(2rem,4vw,3rem);
+    color:rgba(255,255,255,.8); position:relative;
+  }
+  .about__quote{
+    position:absolute; right:max(-1rem, -2.5vw); bottom:-1.6rem;
+    max-width:250px; background:var(--ivory);
+    border:1px solid var(--line); padding:1.2rem 1.3rem;
+    box-shadow:0 26px 50px -34px rgba(60,40,25,.5);
+  }
+  .about__quote p{font-family:var(--serif); font-style:italic; font-size:1.05rem; line-height:1.4;}
+  .about__body p + p{margin-top:1.1rem;}
+  .about__body p{color:var(--ink-soft); max-width:48ch;}
+  .about__body h2{margin-block:1.1rem 1.3rem;}
+  .sig{
+    font-family:var(--serif); font-style:italic; font-size:1.7rem;
+    color:var(--ink); margin-top:1.8rem;
+  }
+  .sig small{
+    display:block; font-family:var(--sans); font-style:normal;
+    font-size:.58rem; letter-spacing:.26em; text-transform:uppercase;
+    color:var(--muted); margin-top:.5rem;
+  }
+
+  /* results */
+  .shots{display:grid; grid-template-columns:repeat(3,1fr); gap:clamp(.7rem,1.6vw,1.3rem);}
+  .shot{
+    position:relative; aspect-ratio:3/4; border-radius:8px; overflow:hidden;
+    background:linear-gradient(170deg, #f3e9df, #dfcbb8 55%, #bfa086);
+    display:grid; place-items:center;
+  }
+  .shot:nth-child(2){background:linear-gradient(190deg, #efe4da, #d8c1ac 50%, #b08a6b);}
+  .shot:nth-child(3){background:linear-gradient(160deg, #f5ece3, #e5d3c2 55%, #c8a891);}
+  .shot::after{
+    content:""; position:absolute; inset:9px; border:1px solid rgba(255,255,255,.45);
+    border-radius:4px; pointer-events:none;
+  }
+  .shot__lbl{
+    position:absolute; top:1rem; left:1rem;
+    font-size:.55rem; letter-spacing:.26em; text-transform:uppercase;
+    color:rgba(60,38,22,.55);
+  }
+  .shot__mid{
+    font-family:var(--serif); font-style:italic; font-size:1.5rem;
+    color:rgba(255,255,255,.85); text-align:center; line-height:1.2;
+  }
+  .shot__mid small{
+    display:block; font-family:var(--sans); font-style:normal;
+    font-size:.52rem; letter-spacing:.28em; text-transform:uppercase;
+    color:rgba(255,255,255,.7); margin-top:.7rem;
+  }
+
+  /* reviews */
+  .reviews{display:grid; grid-template-columns:repeat(3,1fr); gap:1px; background:var(--line); border-block:1px solid var(--line);}
+  .review{
+    background:var(--cream); padding:clamp(1.6rem,3vw,2.6rem);
+    display:flex; flex-direction:column; gap:1.2rem;
+  }
+  .stars{display:flex; gap:.28rem; color:var(--gold); font-size:.72rem; letter-spacing:.14em;}
+  .review blockquote{
+    margin:0; font-family:var(--serif); font-size:clamp(1.12rem,1.5vw,1.32rem);
+    line-height:1.42; font-style:italic; color:var(--ink);
+  }
+  .review figcaption{
+    margin-top:auto; font-size:.6rem; letter-spacing:.24em;
+    text-transform:uppercase; color:var(--muted);
+  }
+
+  /* booking */
+  .book{background:var(--ink); color:var(--cream); overflow:hidden;}
+  .book::before{
+    content:""; position:absolute; left:-15%; top:-40%;
+    width:min(760px,90vw); aspect-ratio:1; border-radius:50%;
+    background:radial-gradient(circle, rgba(189,154,107,.22), rgba(189,154,107,0) 65%);
+  }
+  .book__inner{
+    display:grid; grid-template-columns:1.1fr .9fr;
+    gap:clamp(2.4rem, 5vw, 5rem); align-items:center; position:relative;
+  }
+  .book .eyebrow{color:var(--gold-soft);}
+  .book h2{color:var(--ivory); margin-block:1.1rem 1.2rem;}
+  .book h2 em{color:var(--gold-soft);}
+  .book p{color:rgba(246,240,233,.72); max-width:42ch;}
+  .book__actions{display:flex; flex-wrap:wrap; gap:.8rem; margin-top:2.2rem;}
+  .book .btn--ghost{--fg:var(--cream); border-color:rgba(246,240,233,.28);}
+  .book .btn--ghost:hover{background:rgba(246,240,233,.08); border-color:rgba(246,240,233,.6);}
+  .steps{list-style:none; margin:0; padding:0; display:grid; gap:1px; background:rgba(246,240,233,.14);}
+  .steps li{
+    background:var(--ink); padding:1.35rem 1.4rem;
+    display:flex; gap:1.1rem; align-items:baseline;
+  }
+  .steps b{
+    font-family:var(--serif); font-size:1rem; color:var(--gold-soft);
+    font-weight:400; min-width:1.4rem;
+  }
+  .steps p{font-size:.9rem; color:rgba(246,240,233,.8);}
+  .steps strong{display:block; font-weight:500; color:var(--ivory); font-size:.72rem; letter-spacing:.2em; text-transform:uppercase; margin-bottom:.35rem;}
+
+  /* footer */
+  .foot{background:var(--ink); color:rgba(246,240,233,.6); border-top:1px solid rgba(246,240,233,.12);}
+  .foot__grid{
+    display:flex; flex-wrap:wrap; gap:2rem; justify-content:space-between;
+    padding-block:clamp(2.2rem,4vw,3.2rem); align-items:flex-start;
+  }
+  .foot .brand__word{color:var(--ivory);}
+  .foot__links{display:flex; flex-wrap:wrap; gap:1.6rem;}
+  .foot__links a{font-size:.64rem; letter-spacing:.2em; text-transform:uppercase; transition:color .3s;}
+  .foot__links a:hover{color:var(--ivory);}
+  .foot__base{
+    display:flex; flex-wrap:wrap; gap:1rem; justify-content:space-between;
+    padding-block:1.4rem; border-top:1px solid rgba(246,240,233,.12);
+    font-size:.6rem; letter-spacing:.16em; text-transform:uppercase;
+  }
+
+  /* reveal */
+  .reveal{opacity:0; transform:translateY(22px); transition:opacity .9s var(--ease), transform .9s var(--ease);}
+  .reveal.is-in{opacity:1; transform:none;}
+
+  /* ── responsive ────────────────────────────────────────── */
+  @media (max-width:980px){
+    .nav__links{display:none;}
+    .nav__cta .btn{display:none;}
+    .burger{display:flex;}
+    .hero__grid{grid-template-columns:1fr; gap:3rem;}
+    .hero__visual{order:2;}
+    .about__grid{grid-template-columns:1fr; gap:3.4rem;}
+    .about__visual{max-width:440px;}
+    .book__inner{grid-template-columns:1fr;}
+    .services{grid-template-columns:1fr;}
+    .shots{grid-template-columns:1fr 1fr;}
+    .reviews{grid-template-columns:1fr;}
+  }
+  @media (max-width:620px){
+    .stats__grid{grid-template-columns:1fr; gap:0;}
+    .stat{padding-block:1.5rem; text-align:left; display:flex; align-items:baseline; gap:1rem;}
+    .stat + .stat{border-left:0; border-top:1px solid var(--line);}
+    .stat__num{margin-bottom:0; font-size:1.8rem; min-width:4.6rem;}
+    .shots{grid-template-columns:1fr; max-width:360px; margin-inline:auto;}
+    .shots .shot:nth-child(n+3){display:none;}
+    .chip--a{left:-.4rem; top:8%;}
+    .chip--b{right:-.4rem;}
+    .about__quote{position:static; max-width:none; margin-top:1rem;}
+    .hero__actions .btn{width:100%; justify-content:center;}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation-duration:.001ms !important; transition-duration:.001ms !important;}
+    html{scroll-behavior:auto;}
+    .reveal{opacity:1; transform:none;}
+  }
+</style>
+</head>
+<body>
+
+<header class="nav" id="nav">
+  <div class="wrap nav__inner">
+    <a class="brand" href="#top" aria-label="beautybymonett home">
+      <span class="brand__mark" aria-hidden="true">M</span>
+      <span class="brand__word">beauty<span>by</span>monett</span>
+    </a>
+
+    <nav class="nav__links" aria-label="Primary">
+      <a href="#services">Services</a>
+      <a href="#about">Monet</a>
+      <a href="#results">Results</a>
+      <a href="#reviews">Reviews</a>
+    </nav>
+
+    <div class="nav__cta">
+      <a class="btn" href="#book">Book now</a>
+      <button class="burger" id="burger" aria-expanded="false" aria-controls="mobileMenu" aria-label="Open menu">
+        <span></span><span></span>
+      </button>
+    </div>
+  </div>
+
+  <div class="mobile-menu" id="mobileMenu">
+    <a href="#services">Services</a>
+    <a href="#about">Monet</a>
+    <a href="#results">Results</a>
+    <a href="#reviews">Reviews</a>
+    <a class="btn" href="#book">Book now</a>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- HERO -->
+  <section class="hero">
+    <div class="wrap hero__grid">
+      <div class="hero__text">
+        <span class="hero__badge"><span class="dot"></span> Private whitening studio · by appointment</span>
+        <h1>A brighter smile,<br /><em>beautifully</em> yours.</h1>
+        <p class="hero__sub">
+          Luxury LED teeth whitening in a calm, private setting — up to eight shades
+          brighter in a single session, with aftercare designed to keep sensitivity at zero.
+        </p>
+        <div class="hero__actions">
+          <a class="btn" href="#book">Book your session <span class="arrow" aria-hidden="true">→</span></a>
+          <a class="btn btn--ghost" href="#results">See the glow</a>
+        </div>
+        <p class="hero__note">Now booking · limited appointments each week</p>
+      </div>
+
+      <div class="hero__visual">
+        <!-- PLACEHOLDER: swap .frame for <img src="monet.jpg" alt="Monet, founder of beautybymonett" /> -->
+        <div class="frame">
+          <span class="frame__mono">bbm</span>
+          <span class="frame__tag">studio portrait</span>
+        </div>
+        <div class="chip chip--a">
+          <span class="chip__num">8</span>
+          <span class="chip__lbl">shades brighter</span>
+        </div>
+        <div class="chip chip--b">
+          <span class="chip__num">45<span style="font-size:.8rem">min</span></span>
+          <span class="chip__lbl">in &amp; glowing</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MARQUEE -->
+  <div class="marquee" aria-hidden="true">
+    <div class="marquee__track">
+      <span>Confidence</span><i>✦</i><span>Glow</span><i>✦</i><span>Self-care</span><i>✦</i>
+      <span>Teeth whitening</span><i>✦</i><span>Soft glam</span><i>✦</i><span>Beauty by Monett</span><i>✦</i>
+    </div>
+    <div class="marquee__track">
+      <span>Confidence</span><i>✦</i><span>Glow</span><i>✦</i><span>Self-care</span><i>✦</i>
+      <span>Teeth whitening</span><i>✦</i><span>Soft glam</span><i>✦</i><span>Beauty by Monett</span><i>✦</i>
+    </div>
+  </div>
+
+  <!-- STATS -->
+  <div class="stats">
+    <div class="wrap stats__grid">
+      <div class="stat"><span class="stat__num">6–8</span><span class="stat__lbl">shades lighter</span></div>
+      <div class="stat"><span class="stat__num">45</span><span class="stat__lbl">minutes, one visit</span></div>
+      <div class="stat"><span class="stat__num">0</span><span class="stat__lbl">sensitivity aftercare</span></div>
+    </div>
+  </div>
+
+  <!-- SERVICES -->
+  <section class="band" id="services">
+    <div class="wrap">
+      <div class="head head--split reveal">
+        <div>
+          <span class="gold-line"></span>
+          <h2>The <em>menu</em></h2>
+          <p>Four ways to glow. Every session starts with a shade check and a conversation, so the result looks like you — just lit from within.</p>
+        </div>
+        <a class="btn btn--ghost" href="#book">Reserve a slot</a>
+      </div>
+
+      <div class="services reveal">
+        <article class="service">
+          <div class="service__top">
+            <h3>The Signature</h3>
+            <span class="service__price">from $149</span>
+          </div>
+          <p>Our full ritual: three rounds of LED whitening, desensitising gel and a custom take-home kit to keep the glow going.</p>
+          <div class="service__meta"><span>45 min</span><span>Best results</span></div>
+        </article>
+
+        <article class="service">
+          <div class="service__top">
+            <h3>The Express Lift</h3>
+            <span class="service__price">from $89</span>
+          </div>
+          <p>A single, high-impact round for the last-minute invite — birthdays, dinners, content days, date night.</p>
+          <div class="service__meta"><span>25 min</span><span>Event ready</span></div>
+        </article>
+
+        <article class="service">
+          <div class="service__top">
+            <h3>The At-Home Ritual</h3>
+            <span class="service__price">from $119</span>
+          </div>
+          <p>Custom-fitted trays and professional-grade gel, with a two-week plan and text support whenever you need a check-in.</p>
+          <div class="service__meta"><span>2 week plan</span><span>Custom trays</span></div>
+        </article>
+
+        <article class="service">
+          <div class="service__top">
+            <h3>Bridal &amp; Events</h3>
+            <span class="service__price">by quote</span>
+          </div>
+          <p>Brides, bridesmaids and birthday groups. Group pricing, on-location options and a shoot-ready finish.</p>
+          <div class="service__meta"><span>Groups</span><span>On location</span></div>
+        </article>
+      </div>
+
+      <div class="services__foot reveal">
+        <span>Not sure which is yours? Monet will tell you honestly — that's what the consultation is for.</span>
+        <a class="btn btn--ghost" href="#book">Ask on Instagram</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ABOUT -->
+  <section class="band band--cream" id="about">
+    <div class="wrap about__grid">
+      <div class="about__visual reveal">
+        <!-- PLACEHOLDER: swap .about__frame for a photo of Monet -->
+        <div class="about__frame"><span>Monet</span></div>
+        <div class="about__quote">
+          <p>“A smile is the cheapest luxury you can wear — and I make it look expensive.”</p>
+        </div>
+      </div>
+
+      <div class="about__body reveal">
+        <span class="gold-line"></span>
+        <h2>Meet <em>Monet</em></h2>
+        <p>
+          Monet is a young entrepreneur who turned a love for beauty into a studio of her own.
+          What started as doing her friends' smiles before every big night became beautybymonett —
+          a brand built on soft glam, clean details and that quiet confidence a bright smile gives you.
+        </p>
+        <p>
+          She's certified in professional whitening, obsessive about hygiene and gentleness, and
+          known for making first-timers feel like regulars. No clinical coldness, no rushed
+          appointments — just a warm room, good music and a mirror moment at the end.
+        </p>
+        <p>
+          beautybymonett is still growing, and that's the point: every client is part of the story.
+        </p>
+        <p class="sig">Monet<small>Founder · beautybymonett</small></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- RESULTS -->
+  <section class="band" id="results">
+    <div class="wrap">
+      <div class="head head--split reveal">
+        <div>
+          <span class="gold-line"></span>
+          <h2>Real <em>results</em></h2>
+          <p>Same light, same phone, no filter. Just before and after — the kind of difference people notice before they can name it.</p>
+        </div>
+      </div>
+
+      <div class="shots reveal">
+        <!-- PLACEHOLDER: replace each .shot with a before/after image pair -->
+        <figure class="shot" style="margin:0">
+          <span class="shot__lbl">Client 01</span>
+          <span class="shot__mid">before / after<small>photo coming</small></span>
+        </figure>
+        <figure class="shot" style="margin:0">
+          <span class="shot__lbl">Client 02</span>
+          <span class="shot__mid">before / after<small>photo coming</small></span>
+        </figure>
+        <figure class="shot" style="margin:0">
+          <span class="shot__lbl">Client 03</span>
+          <span class="shot__mid">before / after<small>photo coming</small></span>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <!-- REVIEWS -->
+  <section id="reviews" aria-label="Client reviews">
+    <div class="wrap">
+      <div class="head reveal" style="padding-top:clamp(4rem,9vw,8rem)">
+        <span class="gold-line"></span>
+        <h2>Kind <em>words</em></h2>
+      </div>
+    </div>
+    <div class="reviews">
+      <figure class="review reveal">
+        <span class="stars" aria-label="5 out of 5 stars">★★★★★</span>
+        <blockquote>“I walked out and my best friend asked what I'd had done. Best money I've spent on myself all year.”</blockquote>
+        <figcaption>Aaliyah R.</figcaption>
+      </figure>
+      <figure class="review reveal">
+        <span class="stars" aria-label="5 out of 5 stars">★★★★★</span>
+        <blockquote>“I was so nervous about sensitivity and felt nothing. Monet talks you through every step like a friend would.”</blockquote>
+        <figcaption>Jasmine T.</figcaption>
+      </figure>
+      <figure class="review reveal">
+        <span class="stars" aria-label="5 out of 5 stars">★★★★★</span>
+        <blockquote>“Booked before my birthday and the photos came out unreal. The studio is gorgeous and so calm.”</blockquote>
+        <figcaption>Priya M.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- BOOKING -->
+  <section class="book band" id="book">
+    <div class="wrap book__inner">
+      <div class="reveal">
+        <span class="eyebrow">Appointments</span>
+        <h2>Your glow,<br /><em>booked.</em></h2>
+        <p>
+          Sessions are by appointment only and fill up quickly. Send a DM with your preferred
+          day and Monet will confirm your slot, shade goals and aftercare in one conversation.
+        </p>
+        <div class="book__actions">
+          <!-- PLACEHOLDER: confirm handle / email / phone -->
+          <a class="btn btn--light" href="https://instagram.com/beautybymonett" target="_blank" rel="noopener noreferrer">
+            DM @beautybymonett <span class="arrow" aria-hidden="true">→</span>
+          </a>
+          <a class="btn btn--ghost" href="mailto:hello@beautybymonett.com">Email Monet</a>
+        </div>
+      </div>
+
+      <ol class="steps reveal">
+        <li><b>01</b><div><strong>Say hello</strong><p>DM or email with the service you're eyeing and a couple of days that suit you.</p></div></li>
+        <li><b>02</b><div><strong>Lock your slot</strong><p>A small deposit secures your appointment and comes off your total.</p></div></li>
+        <li><b>03</b><div><strong>Arrive &amp; glow</strong><p>Come 10 minutes early, no whitening toothpaste for 48 hours before, and leave smiling.</p></div></li>
+      </ol>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <div class="foot__grid">
+      <div>
+        <a class="brand" href="#top">
+          <span class="brand__mark" aria-hidden="true">M</span>
+          <span class="brand__word">beauty<span>by</span>monett</span>
+        </a>
+        <p style="margin-top:.9rem; font-size:.78rem; max-width:30ch;">Luxury teeth whitening, softly done. By appointment only.</p>
+      </div>
+      <nav class="foot__links" aria-label="Footer">
+        <a href="#services">Services</a>
+        <a href="#about">Monet</a>
+        <a href="#results">Results</a>
+        <a href="#book">Book</a>
+        <a href="https://instagram.com/beautybymonett" target="_blank" rel="noopener noreferrer">Instagram</a>
+      </nav>
+    </div>
+    <div class="foot__base">
+      <span>© <span id="yr">2026</span> beautybymonett</span>
+      <span>Confidence looks good on you</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+  // year
+  document.getElementById('yr').textContent = new Date().getFullYear();
+
+  // sticky nav border
+  const nav = document.getElementById('nav');
+  const onScroll = () => nav.classList.toggle('is-stuck', window.scrollY > 12);
+  onScroll();
+  window.addEventListener('scroll', onScroll, { passive: true });
+
+  // mobile menu
+  const burger = document.getElementById('burger');
+  const menu = document.getElementById('mobileMenu');
+  burger.addEventListener('click', () => {
+    const open = burger.getAttribute('aria-expanded') === 'true';
+    burger.setAttribute('aria-expanded', String(!open));
+    burger.setAttribute('aria-label', open ? 'Open menu' : 'Close menu');
+    menu.classList.toggle('is-open', !open);
+  });
+  menu.querySelectorAll('a').forEach(a => a.addEventListener('click', () => {
+    burger.setAttribute('aria-expanded', 'false');
+    menu.classList.remove('is-open');
+  }));
+
+  // scroll reveals
+  const items = document.querySelectorAll('.reveal');
+  if ('IntersectionObserver' in window) {
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach(e => {
+        if (e.isIntersecting) { e.target.classList.add('is-in'); io.unobserve(e.target); }
+      });
+    }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 });
+    items.forEach(el => io.observe(el));
+  } else {
+    items.forEach(el => el.classList.add('is-in'));
+  }
+</script>
+</body>
+</html>
