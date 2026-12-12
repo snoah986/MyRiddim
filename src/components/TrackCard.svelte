@@ -78,7 +78,7 @@
 </article>
 
 <style>
-  .card-shell { position:relative; min-width:0; color:#ededed; cursor:pointer; }
+  .card-shell { position:relative; min-width:0; color:#ffffff; cursor:pointer; }
   .card-shell:focus-visible { outline:2px solid #fff; outline-offset:4px; }
   .card-shell:hover { filter:brightness(1.1); }
   .card-main { display:flex; align-items:center; gap:10px; min-width:0; }
@@ -88,22 +88,22 @@
   .compact-art { width:42px; height:42px; flex:0 0 auto; border-radius:8px; box-shadow:none; }
   .art img { display:block; width:100%; height:100%; object-fit:cover; }
   .track-card:hover .art { transform:scale(1.025); box-shadow:0 14px 30px rgba(0,0,0,.55); }
-  .play-mark { position:absolute; right:10px; bottom:10px; display:grid; place-items:center; width:32px; height:32px; border-radius:50%; color:#09090b; background:#fff; opacity:0; transform:translateY(4px); transition:opacity .18s ease,transform .18s ease; font-size:.68rem; }
+  .play-mark { position:absolute; right:10px; bottom:10px; display:grid; place-items:center; width:32px; height:32px; border-radius:50%; color:#050506; background:#fff; opacity:0; transform:translateY(4px); transition:opacity .18s ease,transform .18s ease; font-size:.68rem; }
   .track-card:hover .play-mark,.track-card:focus-visible .play-mark { opacity:1; transform:none; }
   .card-copy { display:flex; min-width:0; flex:1; flex-direction:column; padding:9px 2px 0; }
   .compact-copy { padding:0; }
   .card-copy strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.8rem; font-weight:650; }
   .compact-copy strong { font-size:.75rem; }
-  .metadata { display:block; min-width:0; margin-top:4px; overflow:hidden; color:#71717a; font-size:.68rem; text-overflow:ellipsis; white-space:nowrap; }
+  .metadata { display:block; min-width:0; margin-top:4px; overflow:hidden; color:#6a6a70; font-size:.68rem; text-overflow:ellipsis; white-space:nowrap; }
   .entity { max-width:100%; overflow:hidden; border:0; padding:0; color:inherit; background:transparent; cursor:pointer; font:inherit; text-overflow:ellipsis; white-space:nowrap; }
-  .entity:hover { color:#ededed; text-decoration:underline; }
+  .entity:hover { color:#ffffff; text-decoration:underline; }
   .separator { color:#52525b; }
-  .card-main > time { margin-left:auto; color:#71717a; font:500 .66rem ui-monospace,SFMono-Regular,monospace; font-variant-numeric:tabular-nums; }
+  .card-main > time { margin-left:auto; color:#6a6a70; font:500 .66rem ui-monospace,SFMono-Regular,monospace; font-variant-numeric:tabular-nums; }
   .add-button { position:absolute; top:8px; right:8px; display:grid; place-items:center; width:28px; height:28px; border:1px solid rgba(255,255,255,.12); border-radius:50%; color:#fff; background:rgba(0,0,0,.7); cursor:pointer; opacity:0; transition:opacity .18s ease,background .18s ease; }
   .card-shell:hover .add-button,.card-shell:focus-within .add-button { opacity:1; }
-  .add-button:hover { color:#09090b; background:#fff; }
+  .add-button:hover { color:#050506; background:#fff; }
   .compact-card { display:block; min-height:58px; border-bottom:1px solid rgba(255,255,255,.06); }
   .compact-card .card-main { padding:7px 0; }
   .compact-card .add-button { position:absolute; top:14px; right:0; opacity:1; background:transparent; }
-  .rank { display:inline-block; width:25px; margin-right:7px; color:#71717a; font:500 .68rem ui-monospace,SFMono-Regular,monospace; }
+  .rank { display:inline-block; width:25px; margin-right:7px; color:#6a6a70; font:500 .68rem ui-monospace,SFMono-Regular,monospace; }
 </style>

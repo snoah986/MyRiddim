@@ -35,6 +35,6 @@
 </section>
 
 <style>
-  .favorites-page{min-height:100%;box-sizing:border-box;padding:28px clamp(18px,4vw,48px) 48px;color:#ededed;background:#000}
-  .page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:24px}.eyebrow,.count{margin:0 0 7px;color:#71717a;font:600 .62rem ui-monospace,SFMono-Regular,monospace;letter-spacing:.14em}.page-head h1{margin:0;font-size:clamp(1.8rem,4vw,2.8rem);letter-spacing:-.06em}.count{font-weight:500}.track-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:14px}.empty{color:#71717a;font-size:.78rem}.error-state strong{display:block;color:#fca5a5;margin-bottom:10px}.error-state button{border:1px solid rgba(255,255,255,.13);border-radius:7px;padding:7px 10px;color:#ededed;background:#111113;cursor:pointer;font-size:.68rem}
+  .favorites-page{min-height:100%;box-sizing:border-box;padding:28px clamp(18px,4vw,48px) 48px;color:#ffffff;background:#000}
+  .page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:24px}.eyebrow,.count{margin:0 0 7px;color:#6a6a70;font:600 .62rem ui-monospace,SFMono-Regular,monospace;letter-spacing:.14em}.page-head h1{margin:0;font-size:clamp(1.8rem,4vw,2.8rem);letter-spacing:-.06em}.count{font-weight:500}.track-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:14px}.empty{color:#6a6a70;font-size:.78rem}.error-state strong{display:block;color:#fca5a5;margin-bottom:10px}.error-state button{border:1px solid rgba(255,255,255,.13);border-radius:7px;padding:7px 10px;color:#ffffff;background:#111113;cursor:pointer;font-size:.68rem}
 </style>

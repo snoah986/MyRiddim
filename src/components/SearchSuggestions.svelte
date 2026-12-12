@@ -29,10 +29,10 @@
 {/if}
 
 <style>
-  .suggestions { position:absolute; top:calc(100% + 6px); left:0; right:0; z-index:60; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:4px; padding:6px; border:1px solid #ffffff16; border-radius:12px; background:#111114f5; box-shadow:0 18px 40px #000b; backdrop-filter:blur(18px); }
-  .suggestion { display:flex; align-items:center; gap:8px; min-width:0; padding:6px; border:1px solid transparent; border-radius:8px; color:#ededed; background:transparent; text-align:left; cursor:pointer; }
-  .suggestion:hover,.suggestion.active { border-color:#ffffff18; background:#ffffff0d; }
-  .art { display:grid; place-items:center; width:34px; height:34px; flex:0 0 auto; overflow:hidden; border-radius:6px; color:#71717a; background:#202024; font-size:.8rem; }.art img { width:100%; height:100%; object-fit:cover; }
-  .copy { display:flex; min-width:0; flex-direction:column; }.copy strong,.copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.copy strong { font-size:.68rem; }.copy small { margin-top:2px; color:#71717a; font-size:.58rem; }
+  .suggestions { position:absolute; top:calc(100% + 8px); left:0; right:0; z-index:60; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:4px; padding:6px; border:1px solid var(--hairline); border-radius:14px; background:rgba(18,18,21,.96); box-shadow:var(--shadow); backdrop-filter:blur(18px); }
+  .suggestion { display:flex; align-items:center; gap:10px; min-width:0; min-height:52px; padding:8px; border:1px solid transparent; border-radius:10px; color:var(--text); background:transparent; text-align:left; cursor:pointer; transition:background var(--ease), border-color var(--ease); }
+  .suggestion:hover,.suggestion.active { border-color:var(--hairline); background:rgba(255,255,255,.05); }
+  .art { display:grid; place-items:center; width:36px; height:36px; flex:0 0 auto; overflow:hidden; border-radius:9px; color:var(--dim); background:rgba(255,255,255,.06); font-size:.8rem; }.art img { width:100%; height:100%; object-fit:cover; }
+  .copy { display:flex; min-width:0; flex-direction:column; }.copy strong,.copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }.copy strong { font-size:13px; font-weight:500; }.copy small { margin-top:2px; color:var(--dim); font-size:12px; }
   @media(max-width:560px) { .suggestions { grid-template-columns:1fr; } }
 </style>

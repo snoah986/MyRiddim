@@ -40,10 +40,10 @@
     border: 1px solid #ffffff2b;
     border-radius: 999px;
     color: #18120f;
-    background: #f2ece4;
+    background: #ffffff;
     box-shadow: 0 8px 22px #0008;
     cursor: pointer;
-    font: 700 .65rem 'Manrope', ui-sans-serif, sans-serif;
+    font: 700 10px var(--font);
     opacity: 0;
     pointer-events: none;
     transform: translateY(3px) scale(.96);

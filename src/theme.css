@@ -1,0 +1,90 @@
+/* riddim desktop — one design system, shared with the phone UI.
+   OLED black, acid lime accent, glass only where it adds depth. */
+:root {
+  color-scheme: dark;
+  --bg: #050506;
+  --surface: #121215;
+  --surface-2: #1b1b20;
+  --surface-end: #0d0d10;
+  --surface-glass: rgba(255, 255, 255, 0.04);
+  --paper: #ffffff;
+  --accent: #b8ff2c;
+  --accent-soft: rgba(184, 255, 44, 0.14);
+  --accent-line: rgba(184, 255, 44, 0.32);
+  --text: #ffffff;
+  --dim: #8e8e93;
+  --muted: #8e8e93;
+  --muted-2: #6a6a70;
+  --line: rgba(255, 255, 255, 0.08);
+  --hairline: rgba(255, 255, 255, 0.08);
+  --hairline-strong: rgba(255, 255, 255, 0.14);
+  --radius: 12px;
+  --radius-lg: 16px;
+  --pill: 999px;
+  --gap: 12px;
+  --pad: 20px;
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --font-ui: var(--font);
+  --font-display: var(--font);
+  --shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  --ease: 180ms ease-out;
+
+  /* The artwork palette feeds the ambient glow only; the accent stays lime. */
+  --ambient: #050506;
+  --shadow-color: #050506;
+  --palette-neutral: 1;
+}
+
+html,
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  accent-color: var(--accent);
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 2px;
+}
+
+h1,
+h2,
+h3 {
+  letter-spacing: -0.025em;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+  background-clip: content-box;
+}
+
+input[type='range'] {
+  accent-color: var(--accent);
+}
