@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:5193",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run stage:backend && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -28,20 +28,17 @@
       }
     ],
     "security": {
-      "csp": null
-    }
-  },
-  "plugins": {
-    "updater": {
-      "endpoints": [
-        "https://github.com/snoah986/MyRiddim/releases/latest/download/latest.json"
-      ]
+      "csp": "default-src 'self'; img-src 'self' data: https://*.ytimg.com https://*.googleusercontent.com; media-src 'self' http://127.0.0.1:5178 http://localhost:5178; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http://127.0.0.1:5178 http://localhost:5178"
     }
   },
   "bundle": {
     "active": true,
-    "createUpdaterArtifacts": true,
-    "targets": ["nsis", "app", "dmg"],
+    "createUpdaterArtifacts": false,
+    "targets": [
+      "nsis",
+      "app",
+      "dmg"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -50,7 +47,11 @@
       "icons/icon.png",
       "icons/icon.icns"
     ],
-    "externalBin": ["binaries/ytm-backend"],
-    "resources": ["../backend"]
+    "externalBin": [
+      "binaries/ytm-backend"
+    ],
+    "resources": [
+      "backend-stage"
+    ]
   }
 }

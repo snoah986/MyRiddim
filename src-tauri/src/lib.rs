@@ -54,17 +54,28 @@ impl Drop for BackendProcess {
 }
 
 fn python_script(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
-    let candidates = [
-        std::env::current_dir().ok().map(|dir| dir.join("backend/app.py")),
-        app.path()
-            .resource_dir()
+    // Packaged builds only ever read the bundled copy: a script next to the
+    // working directory must not be able to replace the backend.
+    let resource = app
+        .path()
+        .resource_dir()
+        .ok()
+        .and_then(|dir| {
+            ["backend-stage/app.py", "backend/app.py"]
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|path| path.is_file())
+        });
+    if resource.is_some() {
+        return resource;
+    }
+    if cfg!(debug_assertions) {
+        return std::env::current_dir()
             .ok()
-            .map(|dir| dir.join("backend/app.py")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .find(|path| path.is_file())
+            .map(|dir| dir.join("backend/app.py"))
+            .filter(|path| path.is_file());
+    }
+    None
 }
 
 fn spawn_backend(app: &tauri::AppHandle) -> Option<BackendChild> {
@@ -115,7 +126,6 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
