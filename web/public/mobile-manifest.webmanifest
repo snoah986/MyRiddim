@@ -1,14 +1,14 @@
 {
-  "name": "myriddim Remote",
-  "short_name": "myriddim",
-  "description": "Remote controls for the myriddim desktop music player.",
+  "name": "Riddim",
+  "short_name": "Riddim",
+  "description": "Riddim on your phone: remote, library, lyrics and Party.",
   "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#0d0b0a",
-  "theme_color": "#0d0b0a",
+  "background_color": "#050506",
+  "theme_color": "#050506",
   "lang": "en",
   "icons": [
     {
