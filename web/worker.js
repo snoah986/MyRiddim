@@ -298,10 +298,109 @@ function ytInitialData(html) {
   return null;
 }
 
+// YouTube Music's own search gives real song rows (artist, album, length and
+// square art), not video uploads with channel names. It is tried first; the
+// plain YouTube search below still answers when it is unavailable.
+const YT_MUSIC_BASE = 'https://music.youtube.com/youtubei/v1/';
+const YT_MUSIC_VERSION = '1.20240101.01.00';
+
+function musicSongFromItem(node) {
+  const item = node && node.musicResponsiveListItemRenderer;
+  if (!item) return null;
+  const colText = (col) => textOf(col && col.musicResponsiveListItemFlexColumnRenderer && col.musicResponsiveListItemFlexColumnRenderer.text);
+  const cols = (item.flexColumns || []).map(colText);
+  const runs = (item.flexColumns || []).map((col) => {
+    const text = col && col.musicResponsiveListItemFlexColumnRenderer && col.musicResponsiveListItemFlexColumnRenderer.text;
+    return (text && text.runs) || [];
+  });
+  let id = '';
+  for (const run of runs[0] || []) {
+    const candidate = run && run.navigationEndpoint && run.navigationEndpoint.watchEndpoint && run.navigationEndpoint.watchEndpoint.videoId;
+    if (candidate) { id = candidate; break; }
+  }
+  if (!id) {
+    const overlay = item.overlay && item.overlay.musicItemThumbnailOverlayRenderer;
+    const play = overlay && overlay.content && overlay.content.musicPlayButtonRenderer;
+    id = (play && play.playNavigationEndpoint && play.playNavigationEndpoint.watchEndpoint && play.playNavigationEndpoint.watchEndpoint.videoId) || '';
+  }
+  if (!YT_VIDEO_ID.test(id)) return null;
+  const title = String(cols[0] || '').trim();
+  if (!title) return null;
+  const artists = [];
+  for (const run of runs[1] || []) {
+    const text = String(run && run.text || '').trim();
+    if (!text || text === '•' || text === '·' || text.includes('•')) break;
+    artists.push(text);
+  }
+  let artist = artists.join(', ');
+  if (!artist) artist = String(cols[1] || '').split('•')[0].trim();
+  let duration = '';
+  for (const col of cols.slice(1)) {
+    const hit = /\b(\d{1,2}:\d{2})\b/.exec(col);
+    if (hit) duration = hit[1];
+  }
+  const thumbs = (item.thumbnail && item.thumbnail.musicThumbnailRenderer
+    && item.thumbnail.musicThumbnailRenderer.thumbnail
+    && item.thumbnail.musicThumbnailRenderer.thumbnail.thumbnails) || [];
+  const thumbnail = (thumbs.length && thumbs[thumbs.length - 1] && thumbs[thumbs.length - 1].url)
+    || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  return { id, videoId: id, type: 'song', source: 'youtube', stream: 'full', title, artist, duration, thumbnail };
+}
+
+function collectMusicSongs(node, songs, seen, limit) {
+  if (!node || typeof node !== 'object' || songs.length >= limit) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectMusicSongs(item, songs, seen, limit);
+      if (songs.length >= limit) return;
+    }
+    return;
+  }
+  if (node.musicResponsiveListItemRenderer) {
+    const song = musicSongFromItem(node);
+    if (song && !seen.has(song.videoId)) {
+      seen.add(song.videoId);
+      songs.push(song);
+    }
+    if (songs.length >= limit) return;
+  }
+  for (const key of Object.keys(node)) {
+    const value = node[key];
+    if (value && typeof value === 'object') collectMusicSongs(value, songs, seen, limit);
+    if (songs.length >= limit) return;
+  }
+}
+
+async function youtubeMusicSearch(query, limit) {
+  const response = await fetchTimed(`${YT_MUSIC_BASE}search?prettyPrint=false`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json', 'user-agent': ytUA,
+      'accept-language': 'en-GB,en;q=0.9', origin: 'https://music.youtube.com', referer: 'https://music.youtube.com/',
+      'x-youtube-client-name': '67', 'x-youtube-client-version': YT_MUSIC_VERSION,
+    },
+    body: JSON.stringify({
+      context: { client: { clientName: 'WEB_REMIX', clientVersion: YT_MUSIC_VERSION, hl: 'en', gl: 'GB' } },
+      query, params: YT_SONGS_PARAMS,
+    }),
+  }, 12000);
+  if (!response.ok) throw new Error(`YouTube Music answered ${response.status}`);
+  const songs = [];
+  collectMusicSongs(await response.json(), songs, new Set(), limit);
+  return songs;
+}
+
 async function youtubeSearch(query, limit) {
   const seen = new Set();
   const songs = [];
   let error = null;
+  try {
+    for (const song of await youtubeMusicSearch(query, limit)) {
+      if (song && song.videoId && !seen.has(song.videoId)) { seen.add(song.videoId); songs.push(song); }
+      if (songs.length >= limit) break;
+    }
+  } catch (exc) { error = exc; }
+  if (songs.length) return songs.slice(0, limit);
   try {
     const response = await fetchTimed(`https://www.youtube.com/youtubei/v1/search?key=${YT_KEY}&prettyPrint=false`, {
       method: 'POST',
@@ -618,6 +717,402 @@ async function homeRecommendationsRoute(url) {
   } catch {
     return reply({ error: 'Music is not answering right now', retryable: true, tracks: [] }, 503);
   }
+}
+
+// --- cloud lyrics ------------------------------------------------------------------
+// The published phone app has no computer for lyrics, so the Worker reads the
+// same public catalogues (LRCLIB, NetEase YRC/LRC) and returns the same line and
+// word shape as the desktop. Nothing is stored beyond a short memory cache.
+const cleanText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+const LYRICS_TTL = 10 * 60 * 1000;
+const lyricsCache = new Map();
+const LRC_STAMP = /\[(\d+):(\d+(?:\.\d+)?)\]/g;
+const YRC_LINE = /^\[(\d+),(\d+)\](.*)$/;
+const YRC_WORD = /\((-?\d+),(\d+),\d+\)([^(]+)/g;
+const YRC_JOIN = /^[A-Za-z\u00c0-\u024f\u0400-\u04ff'\u2019-]$/;
+const YRC_PUNCT = /^[^\w\s]$/;
+const LYRICS_CREDIT = /^\s*(?:作词|作曲|编曲|制作人|混音|母带|录音|监制|词|曲|arranger|composer|lyricist|producer|written by|mixed by|mastered by)\s*[:：]/i;
+const NETEASE_HEADERS = { 'user-agent': 'Mozilla/5.0', referer: 'https://music.163.com/', cookie: 'appver=2.0.2' };
+const r3 = (value) => Math.round(Number(value) * 1000) / 1000;
+
+function lyricMatchText(value) {
+  return cleanText(value).toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\b(?:feat|ft|featuring|with|remaster(?:ed)?|live|version)\b/g, ' ')
+    .replace(/[^\w]+/g, ' ')
+    .trim();
+}
+
+function lyricSimilarity(left, right) {
+  const a = lyricMatchText(left);
+  const b = lyricMatchText(right);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const wordsA = new Set(a.split(' '));
+  const wordsB = new Set(b.split(' '));
+  let shared = 0;
+  for (const word of wordsA) if (wordsB.has(word)) shared += 1;
+  const union = new Set([...wordsA, ...wordsB]).size;
+  const overlap = union ? shared / union : 0;
+  return a.includes(b) || b.includes(a) ? Math.max(overlap, 0.8) : overlap;
+}
+
+function parseLrc(text) {
+  const lines = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const stamps = [...raw.matchAll(LRC_STAMP)];
+    if (!stamps.length) continue;
+    const body = raw.replace(/\[[^\]]*\]/g, '').trim();
+    if (!body) continue;
+    for (const match of stamps) {
+      const time = Number(match[1]) * 60 + Number(match[2]);
+      if (Number.isFinite(time)) lines.push({ time: r3(time), text: body });
+    }
+  }
+  return lines.sort((a, b) => a.time - b.time);
+}
+
+function joinTimedTokens(tokens) {
+  const words = [];
+  let current = null;
+  let previousRaw = '';
+  for (const [rawValue, start, end] of tokens) {
+    const raw = String(rawValue || '');
+    const text = raw.trim();
+    if (!text) { current = null; previousRaw = raw; continue; }
+    const glued = current && previousRaw
+      && !/\s$/.test(previousRaw) && !/^\s/.test(raw)
+      && ((YRC_JOIN.test(previousRaw.slice(-1)) && YRC_JOIN.test(raw[0])) || YRC_PUNCT.test(raw[0]));
+    const part = { text, start: r3(start), end: r3(Math.max(start, end)) };
+    if (glued) {
+      if (!current.parts) current.parts = [{ text: current.text, start: current.start, end: current.end }];
+      current.parts.push(part);
+      current.text += text;
+      current.end = part.end;
+    } else {
+      current = { ...part };
+      words.push(current);
+    }
+    if (/\s$/.test(raw)) current = null;
+    previousRaw = raw;
+  }
+  return words;
+}
+
+function parseYrc(yrc) {
+  const lines = [];
+  for (const rawLine of String(yrc || '').split(/\r?\n/)) {
+    const match = YRC_LINE.exec(rawLine.trim());
+    if (!match) continue;
+    const lineStartMs = Number(match[1]);
+    const lineDurationMs = Number(match[2]);
+    const lineStart = lineStartMs / 1000;
+    const lineDuration = lineDurationMs / 1000;
+    const rawTokens = [];
+    let wordMatch;
+    YRC_WORD.lastIndex = 0;
+    while ((wordMatch = YRC_WORD.exec(match[3]))) {
+      rawTokens.push([wordMatch[3], Math.max(0, Number(wordMatch[1])), Math.max(0, Number(wordMatch[2]))]);
+    }
+    // Newer NetEase YRC payloads time tokens from the song start; older ones
+    // time them from the line start. Mark the absolute kind when the first
+    // offset is at or past the line start, or an end passes the line length.
+    const absolute = rawTokens.length > 0 && lineStartMs > 0 && (
+      rawTokens[0][1] >= lineStartMs
+      || Math.max(...rawTokens.map((entry) => entry[1] + entry[2])) > lineDurationMs + 100
+    );
+    const tokens = rawTokens.map(([text, offsetMs, durationMs]) => {
+      const start = (absolute ? offsetMs : lineStartMs + offsetMs) / 1000;
+      return [text, start, start + durationMs / 1000];
+    });
+    const words = joinTimedTokens(tokens);
+    if (!words.length) continue;
+    const text = words.map((word) => word.text).join(' ').trim();
+    if (LYRICS_CREDIT.test(text)) continue;
+    lines.push({
+      start: r3(lineStart), end: r3(lineStart + lineDuration), text,
+      words,
+    });
+  }
+  return lines;
+}
+
+function syllableCount(word) {
+  const token = String(word || '').replace(/[^\w']/g, '');
+  if (!token) return 0;
+  const groups = (token.match(/[aeiouy]+/gi) || []).length;
+  if (groups) {
+    let count = groups;
+    if (/e$/i.test(token) && count > 1 && !/(le|ye)$/i.test(token)) count -= 1;
+    return Math.max(1, count);
+  }
+  return Math.max(1, Math.round(token.length / 3));
+}
+
+function cadenceLines(lrcLines, duration) {
+  if (!Array.isArray(lrcLines) || !lrcLines.length) return [];
+  const source = [];
+  for (let index = 0; index < Math.min(lrcLines.length, 400); index += 1) {
+    const item = lrcLines[index];
+    const start = Number(item && (item.time ?? item.start));
+    const text = cleanText(item && item.text);
+    if (!Number.isFinite(start) || !text) continue;
+    source.push({ start: Math.max(0, start), text });
+  }
+  if (!source.length) return [];
+  const windows = source.map((row, index) => {
+    let end = index + 1 < source.length ? source[index + 1].start : (Number(duration) || row.start + 4);
+    end = Math.max(row.start + 0.35, end);
+    const words = row.text.split(/\s+/).filter(Boolean).map((word) => ({ word, count: syllableCount(word) }));
+    const syllables = words.reduce((sum, entry) => sum + entry.count, 0) || 1;
+    return { ...row, end, words, syllables };
+  });
+  const rates = windows.map((row) => row.syllables / Math.max(0.35, row.end - row.start)).sort((a, b) => a - b);
+  const typical = rates[Math.min(rates.length - 1, Math.floor(rates.length * 0.75))] || 3;
+  return windows.map((row, index) => {
+    let end = row.end;
+    const next = index + 1 < windows.length ? windows[index + 1].start : null;
+    const sung = row.syllables / Math.max(0.8, typical * 0.55) + 0.4;
+    if (end - row.start > Math.max(2.5, sung)) end = row.start + Math.max(1.0, sung);
+    const span = Math.max(0.35, end - row.start);
+    const lineRate = row.syllables / span;
+    const density = Math.max(0.65, Math.min(1.25, lineRate / Math.max(1, typical)));
+    const usableStart = row.start + Math.min(0.08, span * 0.02);
+    const usableSpan = Math.max(0.2, span - (usableStart - row.start));
+    let cursor = usableStart;
+    const words = row.words.map(({ word, count }) => {
+      const wordSpan = usableSpan * (count / row.syllables);
+      const wordEnd = Math.min(end, cursor + wordSpan * Math.min(1, density));
+      const timed = { text: word, start: r3(cursor), end: r3(Math.max(cursor + 0.04, wordEnd)) };
+      cursor = wordEnd;
+      return timed;
+    });
+    return {
+      start: r3(row.start), end: r3(end), text: row.text, words,
+      gapAfter: r3(Math.max(0, (next ?? end) - end)),
+    };
+  });
+}
+
+async function lrclibRecords(title, artist) {
+  const queries = artist
+    ? [{ track_name: title, artist_name: artist }, { q: `${artist} ${title}` }]
+    : [{ q: title }];
+  const out = [];
+  const seen = new Set();
+  for (const query of queries) {
+    try {
+      const url = 'https://lrclib.net/api/search?' + new URLSearchParams(query).toString();
+      const response = await fetchTimed(url, { headers: { 'user-agent': 'myriddim/1.0' } }, 8000);
+      if (!response.ok) continue;
+      const data = await response.json();
+      for (const entry of Array.isArray(data) ? data : []) {
+        if (!entry || !entry.trackName) continue;
+        const key = [entry.trackName, entry.artistName, entry.duration, entry.albumName].join('|');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(entry);
+      }
+    } catch { /* try the next query */ }
+  }
+  return out;
+}
+
+function rankLyricRecords(records, title, artist, seconds) {
+  const ranked = [];
+  for (const record of records || []) {
+    const titleScore = lyricSimilarity(title, record.trackName);
+    if (titleScore < 0.6) continue;
+    const artistScore = artist ? lyricSimilarity(artist, record.artistName) : 1;
+    if (artist && artistScore < 0.45) continue;
+    const recordSeconds = Number(record.duration) || 0;
+    let delta = null;
+    if (seconds && recordSeconds) {
+      delta = seconds - recordSeconds;
+      if (delta < -25 || delta > 240) continue;
+    }
+    let score = titleScore * 4 + artistScore * 2 + (record.syncedLyrics || record.synced ? 1.5 : 0);
+    if (delta !== null) score -= Math.min(Math.abs(delta), 180) / 20;
+    else if (seconds && !recordSeconds) score -= 1.2;
+    ranked.push({ record, score });
+  }
+  ranked.sort((a, b) => b.score - a.score);
+  return ranked.map((entry) => entry.record);
+}
+
+async function neteaseSearch(title, artist) {
+  try {
+    const url = 'https://music.163.com/api/cloudsearch/pc?' + new URLSearchParams({
+      s: `${artist} ${title}`.trim(), type: '1', limit: '6', offset: '0',
+    }).toString();
+    const response = await fetchTimed(url, { headers: NETEASE_HEADERS }, 8000);
+    if (!response.ok) return [];
+    const body = await response.json().catch(() => null);
+    return (body && body.result && body.result.songs) || [];
+  } catch { return []; }
+}
+
+function neteaseArtist(song) {
+  return ((song && (song.ar || song.artists)) || []).map((artist) => artist && artist.name).filter(Boolean).join(', ');
+}
+
+function neteaseMatches(title, artist, song) {
+  if (!song || !song.id || lyricSimilarity(title, song.name) < 0.8) return false;
+  const name = neteaseArtist(song);
+  return !(artist && name) || lyricSimilarity(artist, name) >= 0.6;
+}
+
+async function neteaseLyric(song) {
+  try {
+    const url = 'https://music.163.com/api/song/lyric?' + new URLSearchParams({
+      id: String(song.id), lv: '1', kv: '1', tv: '-1', yv: '1',
+    }).toString();
+    const response = await fetchTimed(url, { headers: NETEASE_HEADERS }, 8000);
+    if (!response.ok) return null;
+    return await response.json().catch(() => null);
+  } catch { return null; }
+}
+
+function lyricsCached(key, build) {
+  const hit = lyricsCache.get(key);
+  if (hit && Date.now() - hit.at < LYRICS_TTL) return Promise.resolve(hit.data);
+  return build().then((data) => {
+    if (lyricsCache.size > 200) {
+      for (const [oldKey] of [...lyricsCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 60)) lyricsCache.delete(oldKey);
+    }
+    lyricsCache.set(key, { at: Date.now(), data });
+    return data;
+  });
+}
+
+async function cloudLineLyrics(title, artist, seconds) {
+  const key = `line:${title}|${artist}|${Math.round(seconds || 0)}`;
+  return await lyricsCached(key, async () => {
+    try {
+      const ranked = rankLyricRecords(await lrclibRecords(title, artist), title, artist, seconds);
+      for (const record of ranked) {
+        if (!record.syncedLyrics) continue;
+        const lines = parseLrc(record.syncedLyrics);
+        if (lines.length) {
+          return { source: 'lrclib', synced: true, lines, duration: Number(record.duration) || null };
+        }
+      }
+      const plain = ranked.find((record) => record.plainLyrics);
+      if (plain) return { source: 'lrclib', synced: false, lines: [], text: plain.plainLyrics, duration: Number(plain.duration) || null };
+    } catch { /* fall through to NetEase */ }
+    try {
+      for (const song of await neteaseSearch(title, artist)) {
+        if (!neteaseMatches(title, artist, song)) continue;
+        const payload = await neteaseLyric(song);
+        const body = payload && payload.lrc && payload.lrc.lyric;
+        const lines = parseLrc(body);
+        const kept = lines.filter((line) => !LYRICS_CREDIT.test(line.text));
+        if (kept.length) return { source: 'netease', synced: true, lines: kept, duration: song.dt ? r3(Number(song.dt) / 1000) : null };
+      }
+    } catch { /* nothing found */ }
+    return null;
+  });
+}
+
+function withMediaDelta(payload, seconds) {
+  if (!payload || !seconds || !payload.duration) return payload;
+  const delta = Math.round((Number(seconds) - Number(payload.duration)) * 100) / 100;
+  return Number.isFinite(delta) ? { ...payload, duration_delta: delta } : payload;
+}
+
+async function cloudKaraokeLyrics(title, artist, seconds) {
+  const key = `kar:${title}|${artist}|${Math.round(seconds || 0)}`;
+  return await lyricsCached(key, async () => {
+    try {
+      for (const song of await neteaseSearch(title, artist)) {
+        if (!neteaseMatches(title, artist, song)) continue;
+        const payload = await neteaseLyric(song);
+        const yrc = payload && payload.yrc && payload.yrc.lyric;
+        const lines = parseYrc(yrc);
+        if (lines.length) {
+          return { source: 'netease_yrc', precise: true, lines, duration: song.dt ? r3(Number(song.dt) / 1000) : null };
+        }
+      }
+    } catch { /* fall through */ }
+    const base = await cloudLineLyrics(title, artist, seconds);
+    if (base && base.synced && base.lines && base.lines.length) {
+      return { source: 'cadence', precise: false, lines: cadenceLines(base.lines, seconds || base.duration), duration: base.duration };
+    }
+    return { source: 'none', precise: false, lines: [] };
+  });
+}
+
+async function lyricsRoute(url) {
+  const title = cleanText(url.searchParams.get('title') || '').slice(0, 200);
+  const artist = cleanText(url.searchParams.get('artist') || '').slice(0, 200);
+  const seconds = Number(url.searchParams.get('duration') || '') || 0;
+  if (!title) return reply({ synced: false, text: '', lines: [] });
+  const base = await cloudLineLyrics(title, artist, seconds);
+  if (!base) return reply({ synced: false, text: '', lines: [] });
+  if (base.synced) {
+    return reply(withMediaDelta({ synced: true, lines: base.lines, source: base.source, duration: base.duration }, seconds));
+  }
+  return reply({ synced: false, text: base.text || '', lines: [], source: base.source, duration: base.duration });
+}
+
+async function karaokeLyricsRoute(url) {
+  const title = cleanText(url.searchParams.get('title') || '').slice(0, 200);
+  const artist = cleanText(url.searchParams.get('artist') || '').slice(0, 200);
+  const seconds = Number(url.searchParams.get('duration') || '') || 0;
+  if (!title) return reply({ source: 'none', precise: false, lines: [] });
+  const data = await cloudKaraokeLyrics(title, artist, seconds);
+  return reply(withMediaDelta(data, seconds));
+}
+
+// --- cloud artist discovery --------------------------------------------------------
+const FEED_ARTIST_LIST = [...new Set(Object.values(FEED_GENRE_ARTISTS).flat())];
+
+function discoverArtistsRoute() {
+  return reply({ artists: FEED_ARTIST_LIST.map((name) => ({ id: null, name, thumbnail: null })) });
+}
+
+async function artistSearchRoute(url) {
+  const query = cleanText(url.searchParams.get('q') || '').slice(0, 120);
+  if (!query) return reply({ results: [] });
+  try {
+    const songs = await youtubeSearch(query, 15);
+    const seen = new Set();
+    const results = [];
+    for (const song of songs) {
+      const name = String(song.artist || '').split(/,|&|\s(?:ft|feat)\.?\s/i)[0]
+        .replace(/\s*-\s*Topic$/i, '').trim();
+      const key = name.toLowerCase();
+      if (!name || key === 'topic' || key === 'auto-generated' || seen.has(key)) continue;
+      seen.add(key);
+      results.push({ type: 'artist', title: name, id: null, thumbnail: null });
+      if (results.length >= 6) break;
+    }
+    return reply({ results });
+  } catch { return reply({ results: [] }); }
+}
+
+async function radioMixRoute(seed) {
+  if (!YT_VIDEO_ID.test(seed)) return reply({ error: 'Invalid video id', tracks: [] }, 400);
+  let title = '';
+  let artist = '';
+  try {
+    const url = `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${seed}`)}&format=json`;
+    const response = await fetchTimed(url, {}, 8000);
+    if (response.ok) {
+      const data = await response.json();
+      title = cleanText(data.title || '');
+      artist = cleanText(data.author_name || '').replace(/\s*-\s*Topic$/i, '');
+    }
+  } catch { /* search a broad seed below */ }
+  const queries = artist ? [`${artist} songs`, `${artist} ${title}`.trim()] : [title || 'songs'];
+  for (const query of queries) {
+    try {
+      const songs = await youtubeSearch(query, 20);
+      const tracks = feedTracks(songs.filter((song) => song.videoId !== seed), 20);
+      if (tracks.length) return reply({ seed, tracks });
+    } catch { /* try the next query */ }
+  }
+  return reply({ error: 'The mix is not answering right now', retryable: true, tracks: [] }, 503);
 }
 
 // --- audio relay ------------------------------------------------------------------
@@ -962,6 +1457,20 @@ export default {
       if (request.method === 'GET' && url.pathname === '/api/home/feed') return await homeFeedRoute(url);
       if (request.method === 'GET' && url.pathname === '/api/home/recommendations') return await homeRecommendationsRoute(url);
       if (request.method === 'POST' && url.pathname === '/api/mix/compile') return await mixCompileRoute(request);
+      if (request.method === 'GET' && url.pathname.startsWith('/api/mix/')) {
+        return await radioMixRoute(decodeURIComponent(url.pathname.slice('/api/mix/'.length)).replace(/\/+$/, ''));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/lyrics') return await lyricsRoute(url);
+      if (request.method === 'GET' && url.pathname === '/api/karaoke-lyrics') return await karaokeLyricsRoute(url);
+      if (request.method === 'GET' && url.pathname === '/api/discover/artists') return discoverArtistsRoute();
+      if (request.method === 'GET' && url.pathname === '/api/search') {
+        if (url.searchParams.get('filter') === 'artists') return await artistSearchRoute(url);
+        try {
+          return await searchRoutes(request, new URL(request.url.replace('/api/search', '/api/yt/search')));
+        } catch {
+          return reply({ error: 'Search is not answering right now', retryable: true }, 503);
+        }
+      }
       if (request.method === 'GET' && (url.pathname === '/api/yt/search' || url.pathname === '/api/sc/search')) {
         try {
           return await searchRoutes(request, url);
