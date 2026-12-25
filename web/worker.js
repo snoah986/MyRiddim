@@ -61,6 +61,27 @@ function ensureSchema(env) {
            PRIMARY KEY (ip, window_start)
          )`,
       ).run();
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS yt_pending (
+           id TEXT PRIMARY KEY,
+           device_code TEXT NOT NULL,
+           interval INTEGER NOT NULL DEFAULT 5,
+           expires_at INTEGER NOT NULL,
+           created_at INTEGER NOT NULL
+         )`,
+      ).run();
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS yt_accounts (
+           id TEXT PRIMARY KEY,
+           access_token TEXT NOT NULL,
+           refresh_token TEXT NOT NULL DEFAULT '',
+           expires_at INTEGER NOT NULL,
+           name TEXT NOT NULL DEFAULT '',
+           picture TEXT NOT NULL DEFAULT '',
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL
+         )`,
+      ).run();
     })().catch((error) => {
       schemaReady = null;
       throw error;
@@ -302,7 +323,10 @@ function ytInitialData(html) {
 // square art), not video uploads with channel names. It is tried first; the
 // plain YouTube search below still answers when it is unavailable.
 const YT_MUSIC_BASE = 'https://music.youtube.com/youtubei/v1/';
-const YT_MUSIC_VERSION = '1.20240101.01.00';
+
+function ytMusicClientVersion() {
+  return '1.' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '.01.00';
+}
 
 function musicSongFromItem(node) {
   const item = node && node.musicResponsiveListItemRenderer;
@@ -323,17 +347,21 @@ function musicSongFromItem(node) {
     const play = overlay && overlay.content && overlay.content.musicPlayButtonRenderer;
     id = (play && play.playNavigationEndpoint && play.playNavigationEndpoint.watchEndpoint && play.playNavigationEndpoint.watchEndpoint.videoId) || '';
   }
+  if (!id && item.playlistItemData) {
+    const fallbackId = String(item.playlistItemData.videoId || '');
+    if (YT_VIDEO_ID.test(fallbackId)) id = fallbackId;
+  }
   if (!YT_VIDEO_ID.test(id)) return null;
   const title = String(cols[0] || '').trim();
   if (!title) return null;
-  const artists = [];
-  for (const run of runs[1] || []) {
-    const text = String(run && run.text || '').trim();
-    if (!text || text === '•' || text === '·' || text.includes('•')) break;
-    artists.push(text);
-  }
-  let artist = artists.join(', ');
-  if (!artist) artist = String(cols[1] || '').split('•')[0].trim();
+  // The second column is "Song • Artist • Album • 4:56" for songs, or
+  // "Video • Channel • 7.7m views • 6:28" for videos. Take the first real
+  // segment: the artist (or channel), never the type word or a count.
+  const typeWords = new Set(['song', 'video', 'album', 'single', 'ep', 'podcast', 'episode', 'upload', 'live']);
+  const segments = String(cols[1] || '').split('•').map((part) => part.trim()).filter(Boolean);
+  const nameSegments = segments.filter((part) => !typeWords.has(part.toLowerCase())
+    && !/^\d{1,2}:\d{2}(?::\d{2})?$/.test(part) && !/\bviews?\b/i.test(part));
+  let artist = nameSegments[0] || segments[0] || '';
   let duration = '';
   for (const col of cols.slice(1)) {
     const hit = /\b(\d{1,2}:\d{2})\b/.exec(col);
@@ -372,17 +400,20 @@ function collectMusicSongs(node, songs, seen, limit) {
 }
 
 async function youtubeMusicSearch(query, limit) {
+  const version = ytMusicClientVersion();
+  const visitor = await youtubeVisitor().catch(() => '');
+  const client = { clientName: 'WEB_REMIX', clientVersion: version, hl: 'en', gl: 'GB' };
+  if (visitor) client.visitorData = visitor;
+  const headers = {
+    'content-type': 'application/json', 'user-agent': ytUA,
+    'accept-language': 'en-GB,en;q=0.9', origin: 'https://music.youtube.com', referer: 'https://music.youtube.com/',
+    'x-youtube-client-name': '67', 'x-youtube-client-version': version,
+    'x-goog-api-format-version': '2',
+  };
+  if (visitor) headers['x-goog-visitor-id'] = visitor;
   const response = await fetchTimed(`${YT_MUSIC_BASE}search?prettyPrint=false`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json', 'user-agent': ytUA,
-      'accept-language': 'en-GB,en;q=0.9', origin: 'https://music.youtube.com', referer: 'https://music.youtube.com/',
-      'x-youtube-client-name': '67', 'x-youtube-client-version': YT_MUSIC_VERSION,
-    },
-    body: JSON.stringify({
-      context: { client: { clientName: 'WEB_REMIX', clientVersion: YT_MUSIC_VERSION, hl: 'en', gl: 'GB' } },
-      query, params: YT_SONGS_PARAMS,
-    }),
+    method: 'POST', headers,
+    body: JSON.stringify({ context: { client }, query, params: YT_SONGS_PARAMS }),
   }, 12000);
   if (!response.ok) throw new Error(`YouTube Music answered ${response.status}`);
   const songs = [];
@@ -390,16 +421,68 @@ async function youtubeMusicSearch(query, limit) {
   return songs;
 }
 
+// JS string escapes (\x3d, \u0026, ...) wrap the data in music.youtube.com's
+// server-rendered page. Decode them, then read the JSON.
+function decodeJsString(raw) {
+  const simple = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', '0': '\0', '\\': '\\', "'": "'", '"': '"', '/': '/' };
+  return String(raw || '').replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)/g, (match, esc) => {
+    if (esc[0] === 'x' && esc.length === 3) return String.fromCharCode(parseInt(esc.slice(1), 16));
+    if (esc[0] === 'u' && esc.length === 5) return String.fromCharCode(parseInt(esc.slice(1), 16));
+    return simple[esc] !== undefined ? simple[esc] : esc;
+  });
+}
+
+function ytMusicPageData(html) {
+  const start = html.indexOf('const initialData = []');
+  const end = start >= 0 ? html.indexOf('YTMUSIC_INITIAL_DATA', start) : -1;
+  if (start >= 0) {
+    const region = html.slice(start, end > start ? end : html.length);
+    const pattern = /data:\s*'((?:[^'\\]|\\.)*)'/g;
+    let match;
+    while ((match = pattern.exec(region))) {
+      const text = decodeJsString(match[1]);
+      if (!text || text[0] !== '{') continue;
+      let data;
+      try { data = JSON.parse(text); } catch { continue; }
+      if (JSON.stringify(data).includes('musicResponsiveListItemRenderer')) return data;
+    }
+  }
+  return ytInitialData(html);
+}
+
+// The POST search endpoint refuses Cloudflare's addresses (HTTP 403), but the
+// search page itself answers. The page carries the same song rows.
+async function youtubeMusicSearchPage(query, limit) {
+  const url = `https://music.youtube.com/search?q=${encodeURIComponent(query)}&sp=${encodeURIComponent(YT_SONGS_PARAMS)}`;
+  const response = await fetchTimed(url, {
+    headers: { 'user-agent': ytUA, 'accept-language': 'en-GB,en;q=0.9', cookie: 'SOCS=CAI' },
+  }, 12000);
+  if (!response.ok) throw new Error(`YouTube Music search page answered ${response.status}`);
+  const data = ytMusicPageData(await response.text());
+  if (!data) throw new Error('YouTube Music search page had no song data');
+  const songs = [];
+  collectMusicSongs(data, songs, new Set(), limit);
+  return songs;
+}
+
 async function youtubeSearch(query, limit) {
   const seen = new Set();
   const songs = [];
   let error = null;
-  try {
-    for (const song of await youtubeMusicSearch(query, limit)) {
+  const add = (list) => {
+    for (const song of list || []) {
       if (song && song.videoId && !seen.has(song.videoId)) { seen.add(song.videoId); songs.push(song); }
       if (songs.length >= limit) break;
     }
+  };
+  try {
+    add(await youtubeMusicSearch(query, limit));
   } catch (exc) { error = exc; }
+  if (!songs.length) {
+    try {
+      add(await youtubeMusicSearchPage(query, limit));
+    } catch (exc) { error = error || exc; }
+  }
   if (songs.length) return songs.slice(0, limit);
   try {
     const response = await fetchTimed(`https://www.youtube.com/youtubei/v1/search?key=${YT_KEY}&prettyPrint=false`, {
@@ -657,11 +740,7 @@ async function buildHomeFeedPage(page) {
   return { page, has_more: page + 1 < FEED_PAGES, signed_in: false, sections };
 }
 
-async function homeFeedRoute(url) {
-  const raw = url.searchParams.get('page');
-  const page = raw === null || raw === '' ? 0 : Number(raw);
-  if (!Number.isInteger(page) || page < 0) return reply({ error: 'page must be an integer', sections: [] }, 400);
-  if (page >= FEED_PAGES) return reply({ page, has_more: false, signed_in: false, sections: [] });
+async function publicHomeFeedReply(page) {
   const cached = homeFeedCache.get(page);
   if (cached && Date.now() - cached.at < FEED_TTL) return reply(cached.data);
   try {
@@ -676,6 +755,31 @@ async function homeFeedRoute(url) {
     return reply({ error: 'The feed is not answering right now', retryable: true,
       page, has_more: true, signed_in: false, sections: [] }, 503);
   }
+}
+
+async function homeFeedRoute(request, url, env) {
+  const raw = url.searchParams.get('page');
+  const page = raw === null || raw === '' ? 0 : Number(raw);
+  if (!Number.isInteger(page) || page < 0) return reply({ error: 'page must be an integer', sections: [] }, 400);
+  if (page >= Math.max(FEED_PAGES, YTM_FEED_PAGES)) return reply({ page, has_more: false, signed_in: false, sections: [] });
+  const account = await accountRow(request, env).catch(() => null);
+  if (account) {
+    try {
+      const sections = await ytmPersonalizedFeedPage(env, account, page);
+      if (sections.length) {
+        return reply({ page, has_more: page + 1 < Math.max(FEED_PAGES, YTM_FEED_PAGES), signed_in: true, sections });
+      }
+    } catch (error) {
+      if (error && error.accountExpired) {
+        return reply({ error: error.message, code: 'account_expired', sections: [] }, 401);
+      }
+      /* the public feed below still answers */
+    }
+    if (page < FEED_PAGES) return await publicHomeFeedReply(page);
+    return reply({ page, has_more: false, signed_in: true, sections: [] });
+  }
+  if (page >= FEED_PAGES) return reply({ page, has_more: false, signed_in: false, sections: [] });
+  return await publicHomeFeedReply(page);
 }
 
 async function mixCompileRoute(request) {
@@ -717,6 +821,616 @@ async function homeRecommendationsRoute(url) {
   } catch {
     return reply({ error: 'Music is not answering right now', retryable: true, tracks: [] }, 503);
   }
+}
+
+// --- direct YouTube account (phone sign-in without a computer) ---------------------
+// The published phone app signs in to the user's YouTube account with Google's
+// device flow: the Worker shows a short code, the user types it at
+// google.com/device, and the Worker collects the token. The OAuth client id
+// and secret are Worker secrets (YT_OAUTH_CLIENT_ID, YT_OAUTH_CLIENT_SECRET).
+// Each phone gets its own random account token; D1 stores only the SHA-256 of
+// that token, with the account's refresh token, so the phone can read its
+// playlists, Liked Music, history and home shelves from YouTube Music.
+const YT_SCOPE = 'https://www.googleapis.com/auth/youtube';
+const OAUTH_DEVICE_URL = 'https://oauth2.googleapis.com/device/code';
+const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const PLAYLIST_ID_RE = /^[A-Za-z0-9_-]{2,120}$/;
+const SET_VIDEO_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
+const YTM_HOME_TTL = 3 * 60 * 1000;
+const YTM_HOME_PER_PAGE = 3;
+const YTM_FEED_PAGES = 60;
+const ytmHomeState = new Map();
+const ytmMembershipCache = new Map();
+
+function randomToken(bytes = 24) {
+  const data = new Uint8Array(bytes);
+  crypto.getRandomValues(data);
+  return [...data].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function oauthClient(env) {
+  const id = String((env && env.YT_OAUTH_CLIENT_ID) || '').trim();
+  const secret = String((env && env.YT_OAUTH_CLIENT_SECRET) || '').trim();
+  return id && secret ? { id, secret } : null;
+}
+
+function accountExpired() {
+  return Object.assign(new Error('YouTube account sign-in expired. Connect again.'), { accountExpired: true });
+}
+
+async function youtubeProfile(accessToken) {
+  try {
+    const response = await fetchTimed('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
+      headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
+    }, 8000);
+    if (!response.ok) return {};
+    const data = await response.json().catch(() => ({}));
+    const snippet = data && data.items && data.items[0] && data.items[0].snippet;
+    if (!snippet) return {};
+    const thumbs = snippet.thumbnails || {};
+    const picture = (thumbs.medium || thumbs.high || thumbs.default || {}).url || '';
+    return { name: String(snippet.title || ''), picture };
+  } catch { return {}; }
+}
+
+async function ytAuthStart(request, env) {
+  if (request.method !== 'POST') return reply({ error: 'Use POST' }, 405);
+  const client = oauthClient(env);
+  if (!client) {
+    return reply({ configured: false, error: 'Direct YouTube sign-in is not set up on this server yet.' }, 503);
+  }
+  await ensureSchema(env);
+  let response;
+  try {
+    response = await fetchTimed(OAUTH_DEVICE_URL, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ client_id: client.id, scope: YT_SCOPE }).toString(),
+    }, 12000);
+  } catch {
+    return reply({ configured: true, error: 'Google is not answering right now. Try again.' }, 503);
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.device_code) {
+    const issue = String(data.error || '');
+    const error = issue === 'unauthorized_client' || issue === 'invalid_client'
+      ? 'Google refused the sign-in client. Check the OAuth client is the “TVs and limited input devices” type.'
+      : 'Google did not start the sign-in. Try again.';
+    return reply({ configured: true, error }, 502);
+  }
+  const session = randomToken(18);
+  const now = Math.floor(Date.now() / 1000);
+  const expiresIn = Math.min(Math.max(Number(data.expires_in) || 600, 60), 1800);
+  const interval = Math.min(Math.max(Number(data.interval) || 5, 5), 30);
+  await env.DB.prepare('INSERT INTO yt_pending (id, device_code, interval, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
+    .bind(await sha256(session), String(data.device_code), interval, now + expiresIn, now).run();
+  await env.DB.prepare('DELETE FROM yt_pending WHERE expires_at < ?').bind(now - 60).run();
+  return reply({
+    session, user_code: data.user_code,
+    verification_url: data.verification_url || data.verification_uri || 'https://www.google.com/device',
+    interval, expires_in: expiresIn,
+  });
+}
+
+async function ytAuthPoll(url, env) {
+  const session = String(url.searchParams.get('session') || '').trim();
+  const client = oauthClient(env);
+  if (!session || !client) return reply({ status: 'error', error: 'Sign-in is not set up.' }, 400);
+  await ensureSchema(env);
+  const key = await sha256(session);
+  const row = await env.DB.prepare('SELECT device_code, interval, expires_at FROM yt_pending WHERE id = ?').bind(key).first();
+  if (!row) return reply({ status: 'expired' });
+  const now = Math.floor(Date.now() / 1000);
+  if (row.expires_at <= now) {
+    await env.DB.prepare('DELETE FROM yt_pending WHERE id = ?').bind(key).run();
+    return reply({ status: 'expired' });
+  }
+  const response = await fetchTimed(OAUTH_TOKEN_URL, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: client.id, client_secret: client.secret, device_code: row.device_code,
+      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+    }).toString(),
+  }, 12000).catch(() => null);
+  if (!response) return reply({ status: 'pending' });
+  const data = await response.json().catch(() => ({}));
+  if (response.ok && data.access_token) {
+    const token = randomToken(24);
+    const profile = await youtubeProfile(String(data.access_token));
+    await env.DB.prepare('DELETE FROM yt_pending WHERE id = ?').bind(key).run();
+    await env.DB.prepare(
+      `INSERT INTO yt_accounts (id, access_token, refresh_token, expires_at, name, picture, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      await sha256(token), String(data.access_token), String(data.refresh_token || ''),
+      now + (Number(data.expires_in) || 3500), profile.name || '', profile.picture || '', now, now,
+    ).run();
+    await env.DB.prepare('DELETE FROM yt_accounts WHERE updated_at < ?').bind(now - 180 * 24 * 60 * 60).run();
+    return reply({ status: 'done', token, account: { name: profile.name || '', picture: profile.picture || '' } });
+  }
+  const issue = String(data.error || '');
+  if (issue === 'authorization_pending') return reply({ status: 'pending' });
+  if (issue === 'slow_down') {
+    const interval = Math.min(30, Math.max(5, (Number(row.interval) || 5) + 5));
+    await env.DB.prepare('UPDATE yt_pending SET interval = ? WHERE id = ?').bind(interval, key).run();
+    return reply({ status: 'pending', interval });
+  }
+  if (issue === 'access_denied') {
+    await env.DB.prepare('DELETE FROM yt_pending WHERE id = ?').bind(key).run();
+    return reply({ status: 'denied' });
+  }
+  if (issue === 'expired_token') {
+    await env.DB.prepare('DELETE FROM yt_pending WHERE id = ?').bind(key).run();
+    return reply({ status: 'expired' });
+  }
+  return reply({ status: 'error', error: 'Google did not finish the sign-in. Try again.' }, 502);
+}
+
+async function accountRow(request, env) {
+  const token = String(request.headers.get('x-riddim-account') || '').trim();
+  if (!/^[a-f0-9]{32,96}$/.test(token)) return null;
+  await ensureSchema(env);
+  const row = await env.DB.prepare(
+    'SELECT id, access_token, refresh_token, expires_at, name, picture, updated_at FROM yt_accounts WHERE id = ?',
+  ).bind(await sha256(token)).first();
+  return row || null;
+}
+
+async function accountAccess(env, row) {
+  const now = Math.floor(Date.now() / 1000);
+  if (row.access_token && Number(row.expires_at) - now > 90) return row.access_token;
+  const client = oauthClient(env);
+  if (!client || !row.refresh_token) {
+    await env.DB.prepare('DELETE FROM yt_accounts WHERE id = ?').bind(row.id).run();
+    throw accountExpired();
+  }
+  const response = await fetchTimed(OAUTH_TOKEN_URL, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: client.id, client_secret: client.secret,
+      grant_type: 'refresh_token', refresh_token: row.refresh_token,
+    }).toString(),
+  }, 12000);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.access_token) {
+    await env.DB.prepare('DELETE FROM yt_accounts WHERE id = ?').bind(row.id).run();
+    throw accountExpired();
+  }
+  const expires = now + (Number(data.expires_in) || 3500);
+  const refresh = String(data.refresh_token || row.refresh_token || '');
+  await env.DB.prepare('UPDATE yt_accounts SET access_token = ?, refresh_token = ?, expires_at = ?, updated_at = ? WHERE id = ?')
+    .bind(String(data.access_token), refresh, expires, now, row.id).run();
+  row.access_token = String(data.access_token);
+  row.expires_at = expires;
+  return row.access_token;
+}
+
+async function ytAuthMe(request, env) {
+  const row = await accountRow(request, env).catch(() => null);
+  if (!row) return reply({ signed_in: false });
+  return reply({ signed_in: true, name: row.name || '', picture: row.picture || '' });
+}
+
+async function ytAuthLogout(request, env) {
+  const token = String(request.headers.get('x-riddim-account') || '').trim();
+  if (token) {
+    await ensureSchema(env);
+    await env.DB.prepare('DELETE FROM yt_accounts WHERE id = ?').bind(await sha256(token)).run();
+  }
+  return reply({ ok: true });
+}
+
+async function ytmAccountPost(env, row, endpoint, body) {
+  const token = await accountAccess(env, row);
+  const version = ytMusicClientVersion();
+  const visitor = await youtubeVisitor().catch(() => '');
+  const client = { clientName: 'WEB_REMIX', clientVersion: version, hl: 'en', gl: 'GB' };
+  if (visitor) client.visitorData = visitor;
+  const headers = {
+    'content-type': 'application/json', 'user-agent': ytUA,
+    'accept-language': 'en-GB,en;q=0.9',
+    origin: 'https://music.youtube.com', referer: 'https://music.youtube.com/', 'x-origin': 'https://music.youtube.com',
+    authorization: `Bearer ${token}`,
+    'x-goog-request-time': String(Math.floor(Date.now() / 1000)),
+    'x-goog-api-format-version': '2',
+    'x-youtube-client-name': '67', 'x-youtube-client-version': version,
+  };
+  if (visitor) headers['x-goog-visitor-id'] = visitor;
+  const response = await fetchTimed(`${YT_MUSIC_BASE}${endpoint}?prettyPrint=false`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ context: { client, user: {} }, ...(body || {}) }),
+  }, 16000);
+  if (response.status === 401) {
+    await env.DB.prepare('DELETE FROM yt_accounts WHERE id = ?').bind(row.id).run();
+    throw accountExpired();
+  }
+  if (!response.ok) throw new Error(`YouTube Music answered ${response.status}`);
+  return await response.json();
+}
+
+function ytmAccountBrowse(env, row, body) {
+  return ytmAccountPost(env, row, 'browse', body);
+}
+
+function walkObjects(node, visit) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) walkObjects(item, visit);
+    return;
+  }
+  visit(node);
+  for (const key of Object.keys(node)) {
+    const value = node[key];
+    if (value && typeof value === 'object') walkObjects(value, visit);
+  }
+}
+
+function lastThumbUrl(thumbnails) {
+  const list = Array.isArray(thumbnails) ? thumbnails : [];
+  const last = list[list.length - 1];
+  return last && last.url ? String(last.url) : '';
+}
+
+function nextContinuation(data) {
+  let token = '';
+  walkObjects(data, (node) => {
+    if (token) return;
+    const item = node.continuationItemRenderer;
+    if (!item) return;
+    const command = item.button && item.button.buttonRenderer && item.button.buttonRenderer.command;
+    const fromButton = command && command.continuationCommand && command.continuationCommand.token;
+    const endpoint = item.continuationEndpoint;
+    const fromEndpoint = endpoint && endpoint.continuationCommand && endpoint.continuationCommand.token;
+    if (fromButton) token = String(fromButton);
+    else if (fromEndpoint) token = String(fromEndpoint);
+  });
+  if (!token) {
+    walkObjects(data, (node) => {
+      const command = !token && node.continuationCommand;
+      if (command && command.token) token = String(command.token);
+    });
+  }
+  return token;
+}
+
+function playlistTrack(renderer) {
+  if (!renderer || !renderer.musicResponsiveListItemRenderer) return null;
+  const r = renderer.musicResponsiveListItemRenderer;
+  const song = musicSongFromItem(renderer);
+  if (!song) return null;
+  let setVideoId = '';
+  walkObjects(r, (node) => {
+    if (setVideoId) return;
+    const edit = node.playlistEditEndpoint;
+    if (!edit || !Array.isArray(edit.actions)) return;
+    for (const action of edit.actions) {
+      if (action && action.setVideoId && (!action.removedVideoId || action.removedVideoId === song.videoId)) {
+        setVideoId = String(action.setVideoId);
+        return;
+      }
+    }
+  });
+  if (!setVideoId && r.playlistItemData && r.playlistItemData.setVideoId) setVideoId = String(r.playlistItemData.setVideoId);
+  if (setVideoId) song.setVideoId = setVideoId;
+  return song;
+}
+
+function twoRowCard(renderer) {
+  if (!renderer || !renderer.musicTwoRowItemRenderer) return null;
+  const r = renderer.musicTwoRowItemRenderer;
+  const title = textOf(r.title).trim();
+  const subtitle = textOf(r.subtitle).trim();
+  const thumb = r.thumbnailRenderer && r.thumbnailRenderer.musicThumbnailRenderer;
+  const thumbnail = lastThumbUrl(thumb && thumb.thumbnail && thumb.thumbnail.thumbnails) || '';
+  const navigation = r.navigationEndpoint || {};
+  const browseId = String(navigation.browseEndpoint && navigation.browseEndpoint.browseId || '');
+  const watchPlaylist = String(navigation.watchEndpoint && navigation.watchEndpoint.playlistId || '');
+  let type = 'playlist';
+  let id = '';
+  if (/^UC/.test(browseId)) { type = 'artist'; id = browseId; }
+  else if (/^MPRE/.test(browseId)) { type = 'album'; id = browseId; }
+  else if (/^VL/.test(browseId)) { id = browseId.slice(2); }
+  else if (browseId) { id = browseId; }
+  else if (watchPlaylist) { id = watchPlaylist; }
+  if (!title || !id) return null;
+  return { id, type, title, subtitle, thumbnail: thumbnail || null };
+}
+
+function ytmHomeShelves(data) {
+  const shelves = [];
+  walkObjects(data, (node) => {
+    const carousel = node.musicCarouselShelfRenderer;
+    const shelf = node.musicShelfRenderer;
+    const renderer = carousel || shelf;
+    if (!renderer) return;
+    let title = '';
+    if (carousel) {
+      const header = renderer.header && renderer.header.musicCarouselShelfBasicHeaderRenderer;
+      if (header) title = textOf(header.title).trim();
+    } else {
+      title = textOf(renderer.title).trim();
+      if (!title && renderer.header) title = textOf(renderer.header).trim();
+    }
+    title = title.slice(0, 80);
+    if (!title) return;
+    const items = [];
+    const seen = new Set();
+    for (const content of renderer.contents || []) {
+      if (!content || typeof content !== 'object') continue;
+      let item = null;
+      if (content.musicResponsiveListItemRenderer) item = playlistTrack(content);
+      else if (content.musicTwoRowItemRenderer) item = twoRowCard(content);
+      if (!item) continue;
+      const key = item.type + ':' + item.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({ ...item, subtitle: item.artist || item.subtitle || '' });
+      if (items.length >= 16) break;
+    }
+    if (!items.length) return;
+    const allSongs = items.every((item) => item.type === 'song');
+    shelves.push({ title, kind: allSongs ? 'tracks' : 'cards', items });
+  });
+  return shelves;
+}
+
+function shelfSectionId(shelf) {
+  const first = shelf.items && shelf.items[0];
+  const seed = String(shelf.title || '') + '|' + String((first && (first.id || first.videoId)) || '');
+  let hash = 5381;
+  for (let i = 0; i < seed.length; i += 1) hash = ((hash * 33) ^ seed.charCodeAt(i)) >>> 0;
+  return 'ytm-' + hash.toString(36);
+}
+
+async function ytmPersonalizedFeedPage(env, row, page) {
+  const now = Date.now();
+  let state = ytmHomeState.get(row.id);
+  if (!state || (page === 0 && now - state.at > YTM_HOME_TTL)) {
+    const data = await ytmAccountBrowse(env, row, { browseId: 'FEmusic_home' });
+    state = { at: now, shelves: ytmHomeShelves(data), continuation: nextContinuation(data) };
+    ytmHomeState.set(row.id, state);
+    if (ytmHomeState.size > 200) {
+      for (const [key] of [...ytmHomeState.entries()].slice(0, 100)) ytmHomeState.delete(key);
+    }
+  }
+  const need = (page + 1) * YTM_HOME_PER_PAGE;
+  let guard = 0;
+  while (state.shelves.length < need && state.continuation && guard < 6) {
+    guard += 1;
+    const data = await ytmAccountBrowse(env, row, { continuation: state.continuation });
+    const more = ytmHomeShelves(data);
+    const token = nextContinuation(data);
+    const known = new Set(state.shelves.map((shelf) => shelf.title.toLowerCase()));
+    for (const shelf of more) {
+      const key = shelf.title.toLowerCase();
+      if (known.has(key)) continue;
+      known.add(key);
+      state.shelves.push(shelf);
+    }
+    if (!token || token === state.continuation) {
+      state.continuation = '';
+      break;
+    }
+    state.continuation = token;
+  }
+  const picked = state.shelves.slice(page * YTM_HOME_PER_PAGE, need);
+  return picked.map((shelf) => ({
+    id: shelfSectionId(shelf), kind: shelf.kind, title: shelf.title, items: shelf.items,
+  }));
+}
+
+function cleanPlaylistId(value) {
+  let id = String(value || '').trim();
+  if (id.startsWith('VL')) id = id.slice(2);
+  return PLAYLIST_ID_RE.test(id) ? id : '';
+}
+
+async function ytmLibraryPlaylists(env, row) {
+  const chunks = [];
+  let data = await ytmAccountBrowse(env, row, { browseId: 'FEmusic_liked_playlists' });
+  chunks.push(data);
+  let token = nextContinuation(data);
+  for (let page = 0; token && page < 4; page += 1) {
+    data = await ytmAccountBrowse(env, row, { continuation: token });
+    chunks.push(data);
+    token = nextContinuation(data);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const chunk of chunks) {
+    walkObjects(chunk, (node) => {
+      if (!node.musicTwoRowItemRenderer) return;
+      const card = twoRowCard(node);
+      if (!card || card.type !== 'playlist') return;
+      const id = cleanPlaylistId(card.id);
+      // "New playlist" is the create button, not a playlist.
+      if (!id || id === 'WL' || seen.has(id)) return;
+      seen.add(id);
+      const countMatch = /(\d[\d,]*)\s*(?:song|track)/i.exec(card.subtitle || '');
+      const auto = /auto playlist/i.test(card.subtitle || '');
+      out.push({
+        id, title: card.title,
+        count: countMatch ? Number(countMatch[1].replace(/,/g, '')) : 0,
+        thumbnail: card.thumbnail || null,
+        owned: id !== 'LM' && !auto && !/^(RD|OLAK)/.test(id),
+      });
+    });
+  }
+  return out;
+}
+
+async function ytmPlaylistDetail(env, row, rawId) {
+  const id = cleanPlaylistId(rawId);
+  if (!id) throw Object.assign(new Error('Invalid playlist id'), { badRequest: true });
+  const chunks = [];
+  let data = await ytmAccountBrowse(env, row, { browseId: 'VL' + id });
+  chunks.push(data);
+  let token = nextContinuation(data);
+  for (let page = 0; token && page < 8; page += 1) {
+    data = await ytmAccountBrowse(env, row, { continuation: token });
+    chunks.push(data);
+    token = nextContinuation(data);
+  }
+  let title = '';
+  let editable = false;
+  const tracks = [];
+  const seen = new Set();
+  for (const chunk of chunks) {
+    walkObjects(chunk, (node) => {
+      if (node.musicEditablePlaylistDetailHeaderRenderer) editable = true;
+      if (!title && node.musicDetailHeaderRenderer) title = textOf(node.musicDetailHeaderRenderer.title).trim();
+      if (!node.musicResponsiveListItemRenderer) return;
+      const track = playlistTrack(node);
+      if (!track || !track.videoId) return;
+      const key = track.videoId + '|' + (track.setVideoId || '');
+      if (seen.has(key)) return;
+      seen.add(key);
+      tracks.push(track);
+    });
+  }
+  return {
+    id, title: title || (id === 'LM' ? 'Liked Music' : 'Playlist'),
+    tracks: tracks.slice(0, 500), owned: editable && id !== 'LM',
+  };
+}
+
+async function ytmRecentTracks(env, row) {
+  const data = await ytmAccountBrowse(env, row, { browseId: 'FEmusic_history' });
+  const tracks = [];
+  const seen = new Set();
+  walkObjects(data, (node) => {
+    if (!node.musicResponsiveListItemRenderer) return;
+    const track = playlistTrack(node);
+    if (!track || !track.videoId) return;
+    const key = track.videoId + '|' + (track.setVideoId || '');
+    if (seen.has(key)) return;
+    seen.add(key);
+    tracks.push(track);
+  });
+  return tracks.slice(0, 40);
+}
+
+async function accountOrReply(request, env) {
+  let row = null;
+  try { row = await accountRow(request, env); } catch { /* database unavailable */ }
+  if (!row) return { error: reply({ error: 'Connect your YouTube account first.', code: 'account_required' }, 401) };
+  return { row };
+}
+
+function accountErrorReply(error) {
+  if (error && error.accountExpired) return reply({ error: error.message, code: 'account_expired' }, 401);
+  if (error && error.badRequest) return reply({ error: error.message }, 400);
+  return reply({ error: 'YouTube account data is not answering right now.', retryable: true }, 503);
+}
+
+async function accountPlaylistsRoute(request, env) {
+  const { row, error } = await accountOrReply(request, env);
+  if (error) return error;
+  try { return reply(await ytmLibraryPlaylists(env, row)); }
+  catch (exc) { return accountErrorReply(exc); }
+}
+
+async function accountPlaylistRoute(request, env, rawId) {
+  const { row, error } = await accountOrReply(request, env);
+  if (error) return error;
+  try { return reply(await ytmPlaylistDetail(env, row, decodeURIComponent(rawId))); }
+  catch (exc) { return accountErrorReply(exc); }
+}
+
+async function accountRecentRoute(request, env) {
+  const { row, error } = await accountOrReply(request, env);
+  if (error) return error;
+  try { return reply({ tracks: await ytmRecentTracks(env, row) }); }
+  catch (exc) { return accountErrorReply(exc); }
+}
+
+async function accountMembershipRoute(request, env, url) {
+  const { row, error } = await accountOrReply(request, env);
+  if (error) return error;
+  const videoId = String(url.searchParams.get('video_id') || '').trim();
+  if (!YT_VIDEO_ID.test(videoId)) return reply({ error: 'Invalid video id' }, 400);
+  const cacheKey = row.id + '|' + videoId;
+  const cached = ytmMembershipCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 5 * 60 * 1000) return reply({ membership: cached.membership });
+  try {
+    const playlists = (await ytmLibraryPlaylists(env, row))
+      .filter((playlist) => playlist.owned && playlist.id !== 'LM').slice(0, 24);
+    const membership = {};
+    for (let index = 0; index < playlists.length; index += 4) {
+      const batch = playlists.slice(index, index + 4);
+      const results = await Promise.all(batch.map((playlist) => ytmPlaylistDetail(env, row, playlist.id)
+        .then((detail) => [playlist.id, detail.tracks.some((track) => track.videoId === videoId)])
+        .catch(() => [playlist.id, false])));
+      for (const [id, has] of results) membership[id] = has;
+    }
+    if (ytmMembershipCache.size > 200) {
+      for (const [key] of [...ytmMembershipCache.entries()].slice(0, 100)) ytmMembershipCache.delete(key);
+    }
+    ytmMembershipCache.set(cacheKey, { at: Date.now(), membership });
+    return reply({ membership });
+  } catch (exc) { return accountErrorReply(exc); }
+}
+
+async function accountPlaylistActionRoute(request, env, url) {
+  const { row, error } = await accountOrReply(request, env);
+  if (error) return error;
+  const body = await readJson(request);
+  if (!body) return reply({ error: 'Expected a JSON body' }, 400);
+  try {
+    if (url.pathname === '/api/playlist/create') {
+      const title = cleanText(body.title).slice(0, 120);
+      if (!title) return reply({ error: 'Playlist name is required' }, 400);
+      const data = await ytmAccountPost(env, row, 'playlist/create', {
+        title, description: cleanText(body.description).slice(0, 400), privacyStatus: 'PRIVATE',
+      });
+      const id = String(data && data.playlistId || '');
+      if (!id) return reply({ error: 'YouTube Music did not make the playlist' }, 502);
+      return reply({ ok: true, id }, 201);
+    }
+    const playlistId = cleanPlaylistId(body.playlist_id);
+    const videoId = String(body.video_id || '').trim();
+    if (!playlistId) return reply({ error: 'Invalid playlist id' }, 400);
+    if (url.pathname === '/api/playlist/add-track') {
+      if (!YT_VIDEO_ID.test(videoId)) return reply({ error: 'Invalid video id' }, 400);
+      const data = await ytmAccountPost(env, row, 'browse/edit_playlist', {
+        playlistId, actions: [{ action: 'ACTION_ADD_VIDEO', addedVideoId: videoId }],
+      });
+      const status = String(data && data.status || '');
+      if (status && !/SUCCEEDED/.test(status)) {
+        return reply({ error: 'That song is already in this playlist', duplicate: true }, 409);
+      }
+      const added = ((data && data.playlistEditResults) || [])[0] || {};
+      const result = added.playlistEditVideoAddedResultData || {};
+      return reply({ ok: true, setVideoId: result.setVideoId || null });
+    }
+    const detail = await ytmPlaylistDetail(env, row, playlistId);
+    const byVideo = (vid) => (detail.tracks.find((track) => track.videoId === vid && track.setVideoId) || {}).setVideoId || '';
+    const givenSet = String(body.set_video_id || '').trim();
+    const setVideoId = SET_VIDEO_ID_RE.test(givenSet) ? givenSet : byVideo(videoId);
+    if (!setVideoId) return reply({ error: 'Track not found in playlist' }, 404);
+    if (url.pathname === '/api/playlist/remove-track') {
+      const data = await ytmAccountPost(env, row, 'browse/edit_playlist', {
+        playlistId, actions: [{ action: 'ACTION_REMOVE_VIDEO', setVideoId, removedVideoId: videoId }],
+      });
+      const status = String(data && data.status || '');
+      if (status && !/SUCCEEDED/.test(status)) return reply({ error: 'YouTube Music did not remove that song' }, 502);
+      return reply({ ok: true });
+    }
+    if (url.pathname === '/api/playlist/move-track') {
+      const beforeId = String(body.before_video_id || '').trim();
+      const givenBefore = String(body.before_set_video_id || '').trim();
+      let beforeSet = '';
+      if (beforeId) {
+        beforeSet = SET_VIDEO_ID_RE.test(givenBefore) && givenBefore !== setVideoId
+          ? givenBefore
+          : (detail.tracks.find((track) => track.videoId === beforeId && track.setVideoId && track.setVideoId !== setVideoId) || {}).setVideoId || '';
+      }
+      const action = { action: 'ACTION_MOVE_VIDEO_BEFORE', setVideoId };
+      if (beforeSet) action.movedSetVideoIdSuccessor = beforeSet;
+      const data = await ytmAccountPost(env, row, 'browse/edit_playlist', { playlistId, actions: [action] });
+      return reply({ ok: true, status: String(data && data.status || '') });
+    }
+    return reply({ error: 'Not found' }, 404);
+  } catch (exc) { return accountErrorReply(exc); }
 }
 
 // --- cloud lyrics ------------------------------------------------------------------
@@ -1454,8 +2168,22 @@ export default {
           return reply({ error: error && error.message ? error.message : 'Registry unavailable' }, 500);
         }
       }
-      if (request.method === 'GET' && url.pathname === '/api/home/feed') return await homeFeedRoute(url);
+      if (url.pathname === '/api/yt/auth/start') return await ytAuthStart(request, env);
+      if (url.pathname === '/api/yt/auth/poll') return await ytAuthPoll(url, env);
+      if (url.pathname === '/api/yt/auth/me') return await ytAuthMe(request, env);
+      if (url.pathname === '/api/yt/auth/logout') return await ytAuthLogout(request, env);
+      if (request.method === 'GET' && url.pathname === '/api/home/feed') return await homeFeedRoute(request, url, env);
       if (request.method === 'GET' && url.pathname === '/api/home/recommendations') return await homeRecommendationsRoute(url);
+      if (request.method === 'GET' && url.pathname === '/api/playlists') return await accountPlaylistsRoute(request, env);
+      if (request.method === 'GET' && url.pathname === '/api/playlists/recent') return reply({ playlists: [] });
+      if (request.method === 'GET' && url.pathname === '/api/playlist/membership') return await accountMembershipRoute(request, env, url);
+      if (request.method === 'POST' && ['/api/playlist/create', '/api/playlist/add-track', '/api/playlist/remove-track', '/api/playlist/move-track'].includes(url.pathname)) {
+        return await accountPlaylistActionRoute(request, env, url);
+      }
+      if (request.method === 'GET' && url.pathname.startsWith('/api/playlist/')) {
+        return await accountPlaylistRoute(request, env, url.pathname.slice('/api/playlist/'.length));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/stats/recent-history') return await accountRecentRoute(request, env);
       if (request.method === 'POST' && url.pathname === '/api/mix/compile') return await mixCompileRoute(request);
       if (request.method === 'GET' && url.pathname.startsWith('/api/mix/')) {
         return await radioMixRoute(decodeURIComponent(url.pathname.slice('/api/mix/'.length)).replace(/\/+$/, ''));

@@ -1,7 +1,7 @@
 // One service worker serves the phone app on both hosts: the desktop at
 // /mobile and the published site at /. Cache the shell so the app opens with
 // no connection; saved songs live in IndexedDB, not here.
-const CACHE = 'myriddim-remote-v23'
+const CACHE = 'myriddim-remote-v24'
 const SCOPE = self.registration.scope
 const APP_URL = SCOPE.endsWith('/mobile/') ? SCOPE.replace(/\/$/, '') : SCOPE
 const SHELL = [APP_URL, new URL('mobile-manifest.webmanifest', SCOPE).href, new URL('mobile-icon.svg', SCOPE).href]
