@@ -10,9 +10,10 @@
  * current public URL, and the short-lived pairing code. No library data, no
  * credentials for YouTube, nothing about what is playing.
  *
- * This Worker deliberately resolves no media itself. Audio and video only ever
- * come from the paired desktop on 127.0.0.1:5178, never from this edge, so no
- * route below can hand third-party audio bytes to a caller.
+ * The Worker also relays audio for the published page when no computer is
+ * paired: `/api/yt/*` and `/api/sc/*` resolve a known video or track id and pass
+ * the bytes through without storing them. The caller never supplies a media
+ * address, and SoundCloud parts must be on SoundCloud's own hosts.
  */
 
 const JSON_HEADERS = {
@@ -201,6 +202,743 @@ async function registry(request, env, url) {
   return reply({ error: 'Not found' }, 404);
 }
 
+// --- search -----------------------------------------------------------------------
+// The published page uses the Worker for YouTube and SoundCloud search when no
+// computer is paired. These routes return song details only: the Worker still
+// never resolves, stores or serves any audio or video bytes.
+const ytUA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const YT_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+const YT_SONGS_PARAMS = 'EgWKAQIIAWoMEA4QChADEAQQCRAF';
+const SC_CLIENT_TTL = 6 * 60 * 60 * 1000;
+const SC_CLIENT_RETRY = 45 * 1000;
+const scClient = { id: '', at: 0, failedAt: 0 };
+
+async function fetchTimed(url, options, ms = 12000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...(options || {}), signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function textOf(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  if (value.simpleText) return String(value.simpleText);
+  if (Array.isArray(value.runs)) return value.runs.map((run) => String(run && run.text ? run.text : '')).join('');
+  if (typeof value === 'object' && value.content) return String(value.content);
+  return '';
+}
+
+function ytSongFromRenderer(video) {
+  const id = String((video && video.videoId) || '');
+  const title = textOf(video && video.title).trim();
+  if (!id || !title) return null;
+  const artist = (textOf(video.ownerText) || textOf(video.longBylineText) || textOf(video.shortBylineText)).trim();
+  const thumbs = (video.thumbnail && video.thumbnail.thumbnails) || [];
+  const thumbnail = (thumbs.length && thumbs[thumbs.length - 1] && thumbs[thumbs.length - 1].url)
+    || `https://i.ytimg.com/vi/${encodeURIComponent(id)}/hqdefault.jpg`;
+  return {
+    id, videoId: id, type: 'song', source: 'youtube', stream: 'full',
+    title, artist, duration: textOf(video.lengthText).trim(), thumbnail,
+  };
+}
+
+function collectYtSongs(node, songs, seen, limit) {
+  if (!node || typeof node !== 'object' || songs.length >= limit) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectYtSongs(item, songs, seen, limit);
+      if (songs.length >= limit) return;
+    }
+    return;
+  }
+  const video = node.videoRenderer || node.compactVideoRenderer;
+  if (video && video.videoId && !seen.has(video.videoId)) {
+    const song = ytSongFromRenderer(video);
+    if (song) { seen.add(song.videoId); songs.push(song); }
+    if (songs.length >= limit) return;
+  }
+  for (const key of Object.keys(node)) {
+    const value = node[key];
+    if (value && typeof value === 'object') collectYtSongs(value, songs, seen, limit);
+    if (songs.length >= limit) return;
+  }
+}
+
+function ytInitialData(html) {
+  const marker = 'ytInitialData';
+  let at = html.indexOf(marker);
+  while (at >= 0) {
+    const start = html.indexOf('{', at);
+    if (start >= 0) {
+      let depth = 0, inString = false, quote = '', escaped = false;
+      for (let i = start; i < html.length; i += 1) {
+        const ch = html[i];
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === quote) inString = false;
+          continue;
+        }
+        if (ch === '"' || ch === "'") { inString = true; quote = ch; continue; }
+        if (ch === '{') depth += 1;
+        else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            try { return JSON.parse(html.slice(start, i + 1)); } catch { break; }
+          }
+        }
+      }
+    }
+    at = html.indexOf(marker, at + marker.length);
+  }
+  return null;
+}
+
+async function youtubeSearch(query, limit) {
+  const seen = new Set();
+  const songs = [];
+  let error = null;
+  try {
+    const response = await fetchTimed(`https://www.youtube.com/youtubei/v1/search?key=${YT_KEY}&prettyPrint=false`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': ytUA,
+        'accept-language': 'en-GB,en;q=0.9',
+        origin: 'https://www.youtube.com',
+        referer: 'https://www.youtube.com/',
+      },
+      body: JSON.stringify({
+        context: { client: { clientName: 'WEB', clientVersion: '2.20240101.00.00', hl: 'en', gl: 'GB' } },
+        query,
+        params: YT_SONGS_PARAMS,
+      }),
+    }, 12000);
+    if (!response.ok) throw new Error(`YouTube answered ${response.status}`);
+    collectYtSongs(await response.json(), songs, seen, limit);
+  } catch (exc) {
+    error = exc;
+  }
+  if (!songs.length) {
+    try {
+      const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=${encodeURIComponent(YT_SONGS_PARAMS)}`;
+      const response = await fetchTimed(url, {
+        headers: { 'user-agent': ytUA, 'accept-language': 'en-GB,en;q=0.9', cookie: 'CONSENT=YES+; SOCS=CAI' },
+      }, 12000);
+      if (!response.ok) throw new Error(`YouTube answered ${response.status}`);
+      const data = ytInitialData(await response.text());
+      if (data) collectYtSongs(data, songs, seen, limit);
+    } catch (exc) {
+      if (!songs.length) error = error || exc;
+    }
+  }
+  if (error && !songs.length) throw error;
+  return songs;
+}
+
+function findScClientId(text) {
+  const patterns = [
+    /[?&,{]\s*client_id\s*[:=]\s*["']([0-9a-zA-Z]{32})["']/,
+    /client_id["']?\s*[:=]\s*["']([0-9a-zA-Z]{32})["']/,
+    /client_id=([0-9a-zA-Z]{32})/,
+  ];
+  for (const pattern of patterns) {
+    const found = pattern.exec(text || '');
+    if (found) return found[1];
+  }
+  return '';
+}
+
+async function soundcloudClientId(force) {
+  const now = Date.now();
+  if (!force && scClient.id && now - scClient.at < SC_CLIENT_TTL) return scClient.id;
+  if (!force && !scClient.id && now - scClient.failedAt < SC_CLIENT_RETRY) return '';
+  try {
+    const page = await fetchTimed('https://soundcloud.com/', {
+      headers: { 'user-agent': ytUA, 'accept-language': 'en-GB,en;q=0.9' },
+    }, 12000);
+    if (!page.ok) throw new Error(`SoundCloud answered ${page.status}`);
+    const html = await page.text();
+    let id = findScClientId(html);
+    if (!id) {
+      const scripts = [...html.matchAll(/<script[^>]+src="(https:\/\/[^"]+\.js)"/g)].map((match) => match[1]);
+      for (const script of scripts.reverse().slice(0, 30)) {
+        try {
+          const asset = await fetchTimed(script, {
+            headers: { 'user-agent': ytUA, 'accept-language': 'en-GB,en;q=0.9' },
+          }, 12000);
+          if (!asset.ok) continue;
+          id = findScClientId(await asset.text());
+          if (id) break;
+        } catch { /* try the next script */ }
+      }
+    }
+    if (id) { scClient.id = id; scClient.at = Date.now(); scClient.failedAt = 0; return id; }
+    scClient.failedAt = Date.now();
+  } catch {
+    scClient.failedAt = Date.now();
+  }
+  return scClient.id || '';
+}
+
+function scStreamKind(raw) {
+  if (!raw || raw.streamable === false) return 'none';
+  const formats = (raw.media && raw.media.transcodings) || [];
+  const plain = (protocol) => formats.some((item) => item && item.format
+    && item.format.protocol === protocol && !String(item.format.mime_type || '').includes('encrypted'));
+  if (String(raw.policy) === 'SNIP') return plain('progressive') ? 'preview' : 'none';
+  if (plain('progressive')) return 'full';
+  if (plain('hls')) return 'full';
+  return 'none';
+}
+
+function scSongFromRaw(raw) {
+  const id = String((raw && raw.id) || '');
+  if (!id) return null;
+  const user = raw.user || {};
+  const artwork = raw.artwork_url || user.avatar_url || '';
+  return {
+    id, videoId: id, type: 'song', source: 'soundcloud', stream: scStreamKind(raw),
+    title: String(raw.title || 'Unknown title'),
+    artist: String(user.username || (raw.publisher_metadata && raw.publisher_metadata.artist) || 'Unknown artist'),
+    duration: Math.max(0, Math.round(Number(raw.duration || 0) / 1000)),
+    thumbnail: String(artwork).replace('-large', '-t500x500'),
+    permalink: String(raw.permalink_url || ''),
+  };
+}
+
+async function soundcloudSearch(query, limit) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const clientId = await soundcloudClientId(attempt > 0);
+    if (!clientId) break;
+    try {
+      const url = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=${limit}&client_id=${encodeURIComponent(clientId)}`;
+      const response = await fetchTimed(url, {
+        headers: { 'user-agent': ytUA, accept: 'application/json', 'accept-language': 'en-GB,en;q=0.9' },
+      }, 12000);
+      if ((response.status === 401 || response.status === 403) && attempt === 0) {
+        scClient.id = ''; scClient.at = 0;
+        lastError = new Error(`SoundCloud answered ${response.status}`);
+        continue;
+      }
+      if (!response.ok) throw new Error(`SoundCloud answered ${response.status}`);
+      const data = await response.json();
+      const songs = ((data && data.collection) || []).map(scSongFromRaw).filter(Boolean).slice(0, limit);
+      return songs;
+    } catch (exc) {
+      lastError = exc;
+      break;
+    }
+  }
+  if (lastError) throw lastError;
+  throw new Error('SoundCloud is not answering right now');
+}
+
+function queryLimit(url) {
+  const query = String(url.searchParams.get('q') || '').trim().slice(0, 120);
+  let limit = Number(url.searchParams.get('limit') || 24);
+  if (!Number.isFinite(limit)) limit = 24;
+  limit = Math.min(Math.max(Math.trunc(limit), 1), 30);
+  return { query, limit };
+}
+
+async function searchRoutes(request, url) {
+  const { query, limit } = queryLimit(url);
+  if (url.pathname === '/api/yt/search') {
+    if (!query) return reply({ query: '', source: 'youtube', songs: [], results: [], tracks: [] });
+    try {
+      const songs = await youtubeSearch(query, limit);
+      return reply({ query, source: 'youtube', songs, results: songs, tracks: songs });
+    } catch {
+      return reply({ error: 'YouTube search is not answering right now', retryable: true,
+        query, source: 'youtube', songs: [], results: [], tracks: [] }, 503);
+    }
+  }
+  if (url.pathname === '/api/sc/search') {
+    if (!query) return reply({ query: '', source: 'soundcloud', configured: true, songs: [], results: [], tracks: [] });
+    try {
+      const songs = await soundcloudSearch(query, limit);
+      return reply({ query, source: 'soundcloud', configured: true, songs, results: songs, tracks: songs });
+    } catch {
+      return reply({ error: 'SoundCloud search is not answering right now', retryable: true,
+        query, source: 'soundcloud', configured: true, songs: [], results: [], tracks: [] }, 503);
+    }
+  }
+  return reply({ error: 'Not found' }, 404);
+}
+
+// --- cloud home feed ---------------------------------------------------------------
+// The published phone app has no paired computer, so its Home page uses the Worker
+// for the same endless feed shape as the desktop: mix cards plus a shelf of songs
+// per page. No account data or listening history is needed or stored.
+const FEED_GENRE_ARTISTS = {
+  'UK Real Rap': ['Nines', 'Potter Payper', 'Skrapz', 'Rimzee'],
+  'UK Drill': ['Digga D', 'CB', 'Suspect', 'Loski'],
+  'US Trap': ['Future', 'Young Thug', '21 Savage', 'Lil Baby'],
+  'Melodic Drill': ['Central Cee', 'Headie One', 'Unknown T', 'Russ Millions'],
+  'Pluggnb': ['Summrs', 'Autumn!', 'Kankan', 'Destroy Lonely'],
+  'Afroswing': ['J Hus', 'NSG', 'Kojo Funds', 'Not3s'],
+  'R&B': ['SZA', 'Brent Faiyaz', 'The Weeknd', 'Victoria Monet'],
+  'Wave': ['Night Lovell', 'Bones', 'Xavier Wulf', 'Ramirez'],
+};
+const FEED_GENRES = Object.keys(FEED_GENRE_ARTISTS);
+const FEED_VARIANTS = [
+  { query: '{genre} hits', title: '{genre} hits' },
+  { query: 'new {genre} songs', title: 'New {genre}' },
+  { query: '{genre} underground', title: '{genre} deep cuts' },
+];
+const FEED_MIX_TITLES = ['Mixes for you', 'More mixes', 'Blends and stations', 'Mix it up'];
+const FEED_PAGES = 40;
+const FEED_TTL = 5 * 60 * 1000;
+const homeFeedCache = new Map();
+
+function feedSeconds(text) {
+  const parts = String(text || '').split(':').map(Number);
+  if (!parts.length || parts.some((part) => !Number.isFinite(part))) return 0;
+  return parts.reduce((total, part) => total * 60 + part, 0);
+}
+
+function feedTracks(songs, limit = 16) {
+  const seen = new Set();
+  const tracks = [];
+  for (const song of songs || []) {
+    const id = String((song && (song.videoId || song.id)) || '');
+    const title = String((song && song.title) || '').trim();
+    if (!YT_VIDEO_ID.test(id) || !title || seen.has(id)) continue;
+    // Long DJ compilations are not a song for a feed shelf or a mix queue.
+    if (feedSeconds(song.duration) > 20 * 60) continue;
+    seen.add(id);
+    tracks.push({ ...song, id, videoId: id, title, type: 'song', source: 'youtube', stream: 'full' });
+    if (tracks.length >= limit) break;
+  }
+  return tracks;
+}
+
+function feedMixCards(page) {
+  const genre = FEED_GENRES[page % FEED_GENRES.length];
+  const pool = FEED_GENRE_ARTISTS[genre].map((name) => ({ name }));
+  const cards = [];
+  for (const [a, b] of [[0, 1], [2, 3], [0, 2], [1, 3], [4, 5]]) {
+    if (b < pool.length) {
+      const names = [pool[a].name, pool[b].name];
+      cards.push({ id: `blend-${page}-${a}-${b}`, type: 'artists', artists: names,
+        title: `${names[0]} + ${names[1]}`, subtitle: 'Artist blend', thumbnail: null });
+    }
+  }
+  if (pool.length >= 3) {
+    const names = pool.slice(0, 3).map((artist) => artist.name);
+    cards.splice(1, 0, { id: `trio-${page}`, type: 'artists', artists: names,
+      title: `${names[0]}, ${names[1]} & ${names[2]}`, subtitle: 'Three-way blend', thumbnail: null });
+  }
+  for (const offset of [0, 1]) {
+    const mixGenre = FEED_GENRES[(page * 2 + offset) % FEED_GENRES.length];
+    cards.push({ id: `genre-${page}-${offset}`, type: 'genre', genre: mixGenre,
+      title: `${mixGenre} Mix`, subtitle: FEED_GENRE_ARTISTS[mixGenre].slice(0, 3).join(', '), thumbnail: null });
+  }
+  return cards.slice(0, 10);
+}
+
+async function buildHomeFeedPage(page) {
+  const sections = [{
+    id: `mixes-${page}`, kind: 'mixes',
+    title: FEED_MIX_TITLES[page % FEED_MIX_TITLES.length], items: feedMixCards(page),
+  }];
+  const genre = FEED_GENRES[page % FEED_GENRES.length];
+  const variant = FEED_VARIANTS[Math.floor(page / FEED_GENRES.length) % FEED_VARIANTS.length];
+  const tracks = feedTracks(await youtubeSearch(variant.query.replace('{genre}', genre), 16), 16);
+  if (tracks.length) {
+    sections.push({ id: `genre-${page}`, kind: 'tracks',
+      title: variant.title.replace('{genre}', genre), items: tracks });
+  }
+  return { page, has_more: page + 1 < FEED_PAGES, signed_in: false, sections };
+}
+
+async function homeFeedRoute(url) {
+  const raw = url.searchParams.get('page');
+  const page = raw === null || raw === '' ? 0 : Number(raw);
+  if (!Number.isInteger(page) || page < 0) return reply({ error: 'page must be an integer', sections: [] }, 400);
+  if (page >= FEED_PAGES) return reply({ page, has_more: false, signed_in: false, sections: [] });
+  const cached = homeFeedCache.get(page);
+  if (cached && Date.now() - cached.at < FEED_TTL) return reply(cached.data);
+  try {
+    const data = await buildHomeFeedPage(page);
+    homeFeedCache.set(page, { at: Date.now(), data });
+    if (homeFeedCache.size > FEED_PAGES * 2) {
+      for (const [key] of [...homeFeedCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, FEED_PAGES)) homeFeedCache.delete(key);
+    }
+    return reply(data);
+  } catch {
+    if (cached) return reply(cached.data);
+    return reply({ error: 'The feed is not answering right now', retryable: true,
+      page, has_more: true, signed_in: false, sections: [] }, 503);
+  }
+}
+
+async function mixCompileRoute(request) {
+  const body = await readJson(request);
+  const raw = body && Array.isArray(body.artists) ? body.artists : null;
+  if (!raw) return reply({ error: 'artists must be an array', tracks: [] }, 400);
+  const names = [];
+  for (const item of raw.slice(0, 10)) {
+    const name = String((item && typeof item === 'object' ? (item.name || item.title) : item) || '').trim().slice(0, 80);
+    if (name && !names.some((seen) => seen.toLowerCase() === name.toLowerCase())) names.push(name);
+  }
+  if (names.length < 2 || names.length > 5) return reply({ error: 'Choose between 2 and 5 artists', tracks: [] }, 400);
+  try {
+    const pools = await Promise.all(names.map((name) => youtubeSearch(`${name} top tracks`, 8).catch(() => [])));
+    const seen = new Set();
+    const round = [];
+    const most = Math.max(0, ...pools.map((pool) => pool.length));
+    for (let i = 0; i < most && round.length < 30; i += 1) {
+      for (const pool of pools) {
+        const song = pool[i];
+        const id = song && (song.videoId || song.id);
+        if (id && !seen.has(id)) { seen.add(id); round.push(song); if (round.length >= 30) break; }
+      }
+    }
+    const tracks = feedTracks(round, 30);
+    if (!tracks.length) return reply({ error: 'No songs found for that mix', tracks: [] }, 404);
+    return reply({ artists: names, tracks });
+  } catch {
+    return reply({ error: 'The mix is not answering right now', retryable: true, tracks: [] }, 503);
+  }
+}
+
+async function homeRecommendationsRoute(url) {
+  const genre = String(url.searchParams.get('genre') || '').trim();
+  if (!FEED_GENRE_ARTISTS[genre]) return reply({ error: 'Unknown genre', tracks: [] }, 400);
+  try {
+    const tracks = feedTracks(await youtubeSearch(`${genre} hits`, 24), 24);
+    return reply({ genre, seeds: FEED_GENRE_ARTISTS[genre], tracks });
+  } catch {
+    return reply({ error: 'Music is not answering right now', retryable: true, tracks: [] }, 503);
+  }
+}
+
+// --- audio relay ------------------------------------------------------------------
+// The published page plays songs without a paired computer through these routes.
+// They resolve a stream address, then relay the bytes. Nothing is stored, and the
+// caller cannot supply a media address: YouTube video ids and SoundCloud track ids
+// are checked, and SoundCloud part addresses must be on SoundCloud's own hosts.
+const YT_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+const SC_TRACK_ID = /^\d{1,20}$/;
+const YT_AUDIO_TTL = 20 * 60 * 1000;
+const SC_STREAM_TTL = 10 * 60 * 1000;
+const AUDIO_MAX_PARTS = 400;
+const AUDIO_MAX_BYTES = 40 * 1024 * 1024;
+const ytAudioCache = new Map();
+const ytVisitor = { data: '', at: 0 };
+const scStreamCache = new Map();
+const VISIONOS_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+
+async function youtubeVisitor(force = false) {
+  const now = Date.now();
+  if (!force && ytVisitor.data && now - ytVisitor.at < 30 * 60 * 1000) return ytVisitor.data;
+  if (force) { ytVisitor.data = ''; ytVisitor.at = 0; }
+  try {
+    const response = await fetchTimed('https://www.youtube.com/', {
+      headers: { 'user-agent': ytUA, 'accept-language': 'en-GB,en;q=0.9', cookie: 'CONSENT=YES+; SOCS=CAI' },
+    }, 12000);
+    if (response.ok) {
+      const html = await response.text();
+      const found = /"visitorData":"([^"]+)"/.exec(html);
+      if (found && found[1]) { ytVisitor.data = found[1]; ytVisitor.at = now; return ytVisitor.data; }
+    }
+  } catch { /* the next request tries again */ }
+  return ytVisitor.data || '';
+}
+
+// YouTube clients that return direct audio URLs without a sign-in token.
+// Visitor data is what keeps the visionOS client out of the bot check; the
+// iOS client is the fallback when visionOS still refuses.
+const YT_AUDIO_CLIENTS = [
+  {
+    id: '101', clientName: 'VISIONOS', clientVersion: '1.02',
+    deviceMake: 'Apple', deviceModel: 'RealityDevice17,1', userAgent: VISIONOS_UA,
+    osName: 'visionOS', osVersion: '26.5.23O471', hl: 'en', gl: 'GB',
+  },
+  {
+    id: '5', clientName: 'IOS', clientVersion: '20.10.4',
+    deviceMake: 'Apple', deviceModel: 'iPhone16,2',
+    userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    osName: 'iPhone', osVersion: '18.3.2.22D82', hl: 'en', gl: 'GB',
+  },
+];
+
+async function youtubePlayer(clientDef, visitor, videoId) {
+  const client = {
+    clientName: clientDef.clientName, clientVersion: clientDef.clientVersion,
+    deviceMake: clientDef.deviceMake, deviceModel: clientDef.deviceModel,
+    userAgent: clientDef.userAgent, osName: clientDef.osName, osVersion: clientDef.osVersion,
+    hl: clientDef.hl, gl: clientDef.gl,
+  };
+  if (visitor) client.visitorData = visitor;
+  const headers = {
+    'content-type': 'application/json', 'user-agent': ytUA,
+    'accept-language': 'en-GB,en;q=0.9', origin: 'https://www.youtube.com', referer: 'https://www.youtube.com/',
+    'x-youtube-client-name': clientDef.id, 'x-youtube-client-version': clientDef.clientVersion,
+  };
+  if (visitor) headers['x-goog-visitor-id'] = visitor;
+  let response;
+  try {
+    response = await fetchTimed(`https://www.youtube.com/youtubei/v1/player?key=${YT_KEY}&prettyPrint=false`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ context: { client }, videoId, contentCheckOk: true, racyCheckOk: true }),
+    }, 12000);
+  } catch {
+    return { retryable: true };
+  }
+  if (!response.ok) return { retryable: response.status >= 500 || response.status === 429 };
+  const data = await response.json().catch(() => null);
+  const status = data && data.playabilityStatus && data.playabilityStatus.status;
+  if (status !== 'OK') {
+    // Signed-out bot checks are temporary; age, private and removed videos are not.
+    const permanent = ['AGE_CHECK_REQUIRED', 'AGE_VERIFICATION_REQUIRED', 'PRIVATE', 'VIDEO_UNAVAILABLE',
+      'UNPLAYABLE', 'ERROR', 'LIVE_STREAM_OFFLINE'].includes(status);
+    return permanent ? { notFound: true } : { retryable: true };
+  }
+  const streaming = data.streamingData || {};
+  const all = [].concat(streaming.adaptiveFormats || [], streaming.formats || []);
+  const formats = all.filter((item) => item && item.url && /^audio\//i.test(String(item.mimeType || '')));
+  if (!formats.length) return { retryable: true };
+  const mp4 = formats.filter((item) => /^audio\/mp4/i.test(String(item.mimeType || '')));
+  const pool = (mp4.length ? mp4 : formats)
+    .slice()
+    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+  const pick = pool[0];
+  return {
+    entry: {
+      url: pick.url,
+      mime: (String(pick.mimeType || 'audio/mp4').split(';')[0] || 'audio/mp4').trim(),
+      at: Date.now(),
+    },
+  };
+}
+
+async function youtubeAudio(videoId) {
+  const cached = ytAudioCache.get(videoId);
+  if (cached && Date.now() - cached.at < YT_AUDIO_TTL) return cached;
+  // YouTube's bot check sticks to the Worker's outbound address for the whole
+  // request, so retrying inside this call does not help. Try both clients and
+  // a fresh visitor id first; if it still refuses, report a temporary failure
+  // so the route can jump to another Worker instance.
+  let visitor = await youtubeVisitor();
+  let sawRetryable = false, sawNotFound = false;
+  const attempts = [
+    [YT_AUDIO_CLIENTS[0], false],
+    [YT_AUDIO_CLIENTS[0], true],
+    [YT_AUDIO_CLIENTS[1], false],
+  ];
+  for (const [client, refresh] of attempts) {
+    if (refresh) visitor = await youtubeVisitor(true);
+    const result = await youtubePlayer(client, visitor, videoId);
+    if (result.entry) {
+      const entry = result.entry;
+      if (ytAudioCache.size > 200) {
+        for (const [key] of [...ytAudioCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 50)) {
+          ytAudioCache.delete(key);
+        }
+      }
+      ytAudioCache.set(videoId, entry);
+      return entry;
+    }
+    if (result.notFound) sawNotFound = true; else sawRetryable = true;
+  }
+  if (sawRetryable || !sawNotFound) {
+    throw Object.assign(new Error('YouTube is not answering right now'), { retryable: true });
+  }
+  throw Object.assign(new Error('This video is not available'), { notFound: true });
+}
+
+function audioResponse(upstream, mime) {
+  const headers = new Headers();
+  headers.set('content-type', upstream.headers.get('content-type') || mime || 'application/octet-stream');
+  headers.set('cache-control', 'no-store');
+  headers.set('x-content-type-options', 'nosniff');
+  for (const name of ['content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
+    const value = upstream.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  if (!headers.has('accept-ranges')) headers.set('accept-ranges', 'bytes');
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
+async function youtubeAudioRoute(request, videoId) {
+  if (!YT_VIDEO_ID.test(videoId)) return reply({ error: 'Invalid video id' }, 400);
+  const range = request.headers.get('range');
+  const run = async () => {
+    const entry = await youtubeAudio(videoId);
+    const headers = { accept: '*/*', 'user-agent': ytUA };
+    if (range) headers.range = range;
+    return { entry, upstream: await fetchTimed(entry.url, { headers }, 20000) };
+  };
+  try {
+    let { entry, upstream } = await run();
+    if (upstream.status === 403 || upstream.status === 410) {
+      // The signed address expired early: resolve the video once more.
+      ytAudioCache.delete(videoId);
+      ({ entry, upstream } = await run());
+    }
+    if (!upstream.ok && upstream.status !== 206) {
+      // A refused or expired media address is usually tied to this Worker
+      // instance. Throw so the catch below can hop to another instance; the
+      // page retries with a backoff instead of the element looping on 5xx.
+      throw Object.assign(new Error(`YouTube audio answered ${upstream.status}`), { retryable: true });
+    }
+    return audioResponse(upstream, entry.mime);
+  } catch (error) {
+    const notFound = !!(error && error.notFound);
+    // YouTube's bot check can stick to one Worker instance. A redirect to
+    // another standard HTTPS port gives the audio element a new connection,
+    // which usually lands on an instance that YouTube will answer.
+    const hops = ['8443', '2053', '2083', '2087', '2096'];
+    const url = new URL(request.url);
+    const hop = Math.max(0, Math.min(hops.length, Number(url.searchParams.get('hop') || 0)));
+    if (!notFound && (url.pathname.startsWith('/api/yt/audio/') || url.pathname.startsWith('/api/yt/file/')) && hop < hops.length) {
+      const next = `https://${url.hostname}:${hops[hop]}${url.pathname}?hop=${hop + 1}`;
+      return new Response(null, { status: 302, headers: { location: next, 'cache-control': 'no-store' } });
+    }
+    return reply({ error: notFound ? 'This song is not available' : 'Audio is not answering right now', retryable: !notFound }, 404);
+  }
+}
+
+function scPick(raw) {
+  const formats = ((raw && raw.media && raw.media.transcodings) || []);
+  const usable = [];
+  for (const item of formats) {
+    const shape = (item && item.format) || {};
+    const protocol = String(shape.protocol || '');
+    const mime = String(shape.mime_type || '');
+    if (protocol !== 'progressive' && protocol !== 'hls') continue;
+    if (mime.includes('encrypted') || !item.url) continue;
+    const rank = protocol === 'progressive' ? 0 : (mime.includes('mpeg') ? 1 : 2);
+    usable.push({ rank, item });
+  }
+  usable.sort((a, b) => a.rank - b.rank);
+  return usable.map((entry) => entry.item);
+}
+
+async function scJson(url, extra, attempt = 0) {
+  const clientId = await soundcloudClientId(attempt > 0);
+  if (!clientId) throw new Error('SoundCloud is not answering right now');
+  const target = new URL(url);
+  target.searchParams.set('client_id', clientId);
+  if (extra) for (const [key, value] of Object.entries(extra)) if (value) target.searchParams.set(key, value);
+  const response = await fetchTimed(target.toString(), {
+    headers: { 'user-agent': ytUA, accept: 'application/json', 'accept-language': 'en-GB,en;q=0.9' },
+  }, 12000);
+  if ((response.status === 401 || response.status === 403) && attempt === 0) {
+    scClient.id = ''; scClient.at = 0;
+    return await scJson(url, extra, 1);
+  }
+  if (!response.ok) throw new Error(`SoundCloud answered ${response.status}`);
+  return await response.json();
+}
+
+function cacheScStream(trackId, entry) {
+  if (scStreamCache.size > 100) {
+    for (const [key] of [...scStreamCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 25)) {
+      scStreamCache.delete(key);
+    }
+  }
+  scStreamCache.set(trackId, entry);
+  return entry;
+}
+
+async function soundCloudStream(trackId) {
+  const cached = scStreamCache.get(trackId);
+  if (cached && Date.now() - cached.at < SC_STREAM_TTL) return cached;
+  const raw = await scJson(`https://api-v2.soundcloud.com/tracks/${trackId}`);
+  const candidates = scPick(raw);
+  if (!candidates.length) throw Object.assign(new Error('Not available on SoundCloud'), { notFound: true });
+  let lastError = null;
+  for (const item of candidates) {
+    try {
+      const resolved = await scJson(item.url, raw.track_authorization ? { track_authorization: raw.track_authorization } : null);
+      const mediaUrl = resolved && resolved.url;
+      if (!mediaUrl) continue;
+      const shape = item.format || {};
+      if (String(shape.protocol || '') === 'progressive') {
+        return cacheScStream(trackId, { mode: 'one', url: mediaUrl, mime: 'audio/mpeg', at: Date.now() });
+      }
+      const playlist = await fetchTimed(mediaUrl, { headers: { 'user-agent': ytUA } }, 15000);
+      if (!playlist.ok) throw new Error(`SoundCloud playlist answered ${playlist.status}`);
+      const text = await playlist.text();
+      const init = /#EXT-X-MAP:URI="([^"]+)"/.exec(text);
+      const parts = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith('#'));
+      if (!parts.length || parts.length + (init ? 1 : 0) > AUDIO_MAX_PARTS) {
+        throw new Error('SoundCloud stream is too long');
+      }
+      const base = new URL(mediaUrl);
+      const urls = (init ? [init[1]] : []).concat(parts).map((part) => new URL(part, base).toString());
+      const mime = String(shape.mime_type || '').includes('mpeg') ? 'audio/mpeg' : 'audio/mp4';
+      return cacheScStream(trackId, { mode: 'parts', parts: urls, mime, at: Date.now() });
+    } catch (exc) {
+      lastError = exc;
+    }
+  }
+  throw lastError || new Error('Not available on SoundCloud');
+}
+
+async function soundCloudInfo(trackId) {
+  if (!SC_TRACK_ID.test(trackId)) return reply({ error: 'Invalid track id' }, 400);
+  try {
+    const stream = await soundCloudStream(trackId);
+    if (stream.mode === 'parts') return reply({ id: trackId, mode: 'parts', mime: stream.mime, parts: stream.parts });
+    return reply({ id: trackId, mode: 'one', mime: stream.mime });
+  } catch (error) {
+    const notFound = !!(error && error.notFound);
+    return reply({ error: notFound ? 'Not available on SoundCloud' : 'SoundCloud is not answering right now', retryable: !notFound }, notFound ? 404 : 502);
+  }
+}
+
+async function soundCloudAudioRoute(request, trackId) {
+  if (!SC_TRACK_ID.test(trackId)) return reply({ error: 'Invalid track id' }, 400);
+  try {
+    const stream = await soundCloudStream(trackId);
+    if (stream.mode !== 'one') return reply({ error: 'Use the part list for this song' }, 409);
+    const range = request.headers.get('range');
+    const headers = { 'user-agent': ytUA, accept: '*/*' };
+    if (range) headers.range = range;
+    const upstream = await fetchTimed(stream.url, { headers }, 20000);
+    if (!upstream.ok && upstream.status !== 206) {
+      const retryable = upstream.status === 429 || upstream.status >= 500;
+      return reply({ error: 'This song is not available right now', retryable }, retryable ? 502 : 404);
+    }
+    return audioResponse(upstream, stream.mime);
+  } catch (error) {
+    const notFound = !!(error && error.notFound);
+    return reply({ error: notFound ? 'Not available on SoundCloud' : 'SoundCloud is not answering right now', retryable: !notFound }, notFound ? 404 : 502);
+  }
+}
+
+function soundCloudHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  return host === 'soundcloud.cloud' || host.endsWith('.soundcloud.cloud')
+    || host === 'sndcdn.com' || host.endsWith('.sndcdn.com');
+}
+
+async function soundCloudPartRoute(url) {
+  let parsed;
+  try { parsed = new URL(url); } catch { return reply({ error: 'Bad part address' }, 400); }
+  if (parsed.protocol !== 'https:' || !soundCloudHost(parsed.hostname)) {
+    return reply({ error: 'Bad part address' }, 400);
+  }
+  const upstream = await fetchTimed(parsed.toString(), { headers: { 'user-agent': ytUA, accept: '*/*' } }, 20000);
+  if (!upstream.ok) return reply({ error: 'SoundCloud part failed', retryable: true }, 502);
+  const size = Number(upstream.headers.get('content-length') || 0);
+  if (size > 8 * 1024 * 1024) return reply({ error: 'SoundCloud part is too big' }, 502);
+  const headers = new Headers();
+  headers.set('content-type', upstream.headers.get('content-type') || 'application/octet-stream');
+  headers.set('cache-control', 'no-store');
+  return new Response(upstream.body, { status: 200, headers });
+}
+
 async function phonePage(request, url, env) {
   const asset = await env.ASSETS.fetch(new URL('/index.html', url).toString());
   const headers = new Headers(asset.headers);
@@ -221,8 +959,38 @@ export default {
           return reply({ error: error && error.message ? error.message : 'Registry unavailable' }, 500);
         }
       }
-      // /api/yt/* and /api/sc/* used to resolve and relay audio here. They are
-      // gone: this Worker never returns third-party media to any caller.
+      if (request.method === 'GET' && url.pathname === '/api/home/feed') return await homeFeedRoute(url);
+      if (request.method === 'GET' && url.pathname === '/api/home/recommendations') return await homeRecommendationsRoute(url);
+      if (request.method === 'POST' && url.pathname === '/api/mix/compile') return await mixCompileRoute(request);
+      if (request.method === 'GET' && (url.pathname === '/api/yt/search' || url.pathname === '/api/sc/search')) {
+        try {
+          return await searchRoutes(request, url);
+        } catch {
+          return reply({ error: 'Search is not answering right now', retryable: true }, 503);
+        }
+      }
+      if (request.method === 'GET' || request.method === 'HEAD') {
+        try {
+          if (url.pathname.startsWith('/api/yt/audio/') || url.pathname.startsWith('/api/yt/file/')) {
+            const at = url.pathname.startsWith('/api/yt/audio/') ? '/api/yt/audio/'.length : '/api/yt/file/'.length;
+            return await youtubeAudioRoute(request, decodeURIComponent(url.pathname.slice(at)));
+          }
+          if (url.pathname.startsWith('/api/sc/info/')) {
+            return await soundCloudInfo(decodeURIComponent(url.pathname.slice('/api/sc/info/'.length)));
+          }
+          if (url.pathname.startsWith('/api/sc/audio/')) {
+            return await soundCloudAudioRoute(request, decodeURIComponent(url.pathname.slice('/api/sc/audio/'.length)));
+          }
+          if (url.pathname === '/api/sc/part') {
+            return await soundCloudPartRoute(url.searchParams.get('u') || '');
+          }
+        } catch (error) {
+          const notFound = !!(error && error.notFound);
+          return reply({ error: notFound ? 'This song is not available' : 'Audio is not answering right now', retryable: !notFound }, 404);
+        }
+      }
+      // No other /api/yt/* or /api/sc/* path exists. The calls above only resolve
+      // a known video or track id; the caller never supplies a media address.
       return reply({ error: 'Not found' }, 404);
     }
     if (url.pathname === '/' || url.pathname === '/mobile') {
