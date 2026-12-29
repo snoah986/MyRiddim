@@ -82,6 +82,35 @@ function ensureSchema(env) {
            updated_at INTEGER NOT NULL
          )`,
       ).run();
+      // SoundCloud songs added to a YouTube playlist stay here, in Riddim only.
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS yt_playlist_extras (
+           account_id TEXT NOT NULL,
+           playlist_id TEXT NOT NULL,
+           video_id TEXT NOT NULL,
+           track TEXT NOT NULL,
+           position INTEGER NOT NULL DEFAULT 0,
+           created_at INTEGER NOT NULL,
+           PRIMARY KEY (account_id, playlist_id, video_id)
+         )`,
+      ).run();
+      // Browser sign-in: a pending Google redirect and its one-time handoff.
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS yt_web_pending (
+           state_hash TEXT PRIMARY KEY,
+           verifier TEXT NOT NULL,
+           redirect_uri TEXT NOT NULL,
+           handoff_hash TEXT NOT NULL,
+           status TEXT NOT NULL DEFAULT 'pending',
+           error TEXT NOT NULL DEFAULT '',
+           token TEXT NOT NULL DEFAULT '',
+           name TEXT NOT NULL DEFAULT '',
+           picture TEXT NOT NULL DEFAULT '',
+           expires_at INTEGER NOT NULL,
+           created_at INTEGER NOT NULL
+         )`,
+      ).run();
+      await env.DB.prepare('CREATE INDEX IF NOT EXISTS yt_web_pending_handoff ON yt_web_pending (handoff_hash)').run();
     })().catch((error) => {
       schemaReady = null;
       throw error;
@@ -833,6 +862,7 @@ async function homeRecommendationsRoute(url) {
 // playlists, Liked Music, history and home shelves from YouTube Music.
 const YT_SCOPE = 'https://www.googleapis.com/auth/youtube';
 const OAUTH_DEVICE_URL = 'https://oauth2.googleapis.com/device/code';
+const OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const PLAYLIST_ID_RE = /^[A-Za-z0-9_-]{2,120}$/;
 const SET_VIDEO_ID_RE = /^[A-Za-z0-9_-]{4,80}$/;
@@ -963,6 +993,175 @@ async function ytAuthPoll(url, env) {
     return reply({ status: 'expired' });
   }
   return reply({ status: 'error', error: 'Google did not finish the sign-in. Try again.' }, 502);
+}
+
+// --- browser sign-in: open Google in the phone browser, like the desktop app ---
+function base64Url(bytes) {
+  let binary = '';
+  for (const byte of new Uint8Array(bytes)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function htmlPage(title, message, origin) {
+  const safeTitle = String(title).replace(/[<>&]/g, '');
+  const safeMessage = String(message).replace(/[<>&]/g, '');
+  const back = origin ? `https://${origin}` : '';
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safeTitle}</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0b0e;color:#f2f2f5;font:16px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;text-align:center;padding:24px}main{max-width:360px}h1{font-size:24px;margin:0 0 10px}p{color:#a9a9b4;margin:0 0 22px}a{display:inline-block;padding:14px 26px;border-radius:999px;background:#6ea8ff;color:#07080c;font-weight:700;text-decoration:none}</style></head>
+<body><main><h1>${safeTitle}</h1><p>${safeMessage}</p>${back ? `<a href="${back}/">Go back to Riddim</a>` : ''}</main>
+<script>setTimeout(function(){try{window.close()}catch(e){}},400);</script></body></html>`;
+  return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+}
+
+async function ytAuthWebStart(request, env) {
+  if (request.method !== 'POST') return reply({ error: 'Use POST' }, 405);
+  const client = oauthClient(env);
+  if (!client) {
+    return reply({ configured: false, error: 'Direct YouTube sign-in is not set up on this server yet.' }, 503);
+  }
+  const body = (await readJson(request)) || {};
+  const handoff = String(body.handoff || '').trim();
+  if (!/^[a-f0-9]{32,96}$/.test(handoff)) return reply({ error: 'Could not start YouTube sign-in.' }, 400);
+  await ensureSchema(env);
+  const redirectUri = new URL(request.url).origin + '/api/yt/auth/callback';
+  const state = randomToken(24);
+  const verifier = base64Url(crypto.getRandomValues(new Uint8Array(48)));
+  const challenge = base64Url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.prepare(
+    `INSERT INTO yt_web_pending (state_hash, verifier, redirect_uri, handoff_hash, status, expires_at, created_at)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+  ).bind(await sha256(state), verifier, redirectUri, await sha256(handoff), now + 900, now).run();
+  await env.DB.prepare('DELETE FROM yt_web_pending WHERE expires_at < ?').bind(now - 600).run();
+  const auth = new URL(OAUTH_AUTH_URL);
+  auth.searchParams.set('client_id', client.id);
+  auth.searchParams.set('redirect_uri', redirectUri);
+  auth.searchParams.set('response_type', 'code');
+  auth.searchParams.set('scope', YT_SCOPE);
+  auth.searchParams.set('access_type', 'offline');
+  auth.searchParams.set('prompt', 'consent');
+  auth.searchParams.set('state', state);
+  auth.searchParams.set('code_challenge', challenge);
+  auth.searchParams.set('code_challenge_method', 'S256');
+  return reply({ configured: true, url: auth.toString(), redirect_uri: redirectUri, expires_in: 900 });
+}
+
+async function ytAuthCallback(request, env, url) {
+  const state = String(url.searchParams.get('state') || '').trim();
+  const code = String(url.searchParams.get('code') || '').trim();
+  const denied = String(url.searchParams.get('error') || '').trim();
+  if (!state) return htmlPage('YouTube sign-in', 'This sign-in link is not valid. Open Riddim and tap Connect YouTube account again.', '');
+  let row = null;
+  try {
+    await ensureSchema(env);
+    row = await env.DB.prepare('SELECT * FROM yt_web_pending WHERE state_hash = ?').bind(await sha256(state)).first();
+  } catch { /* database unavailable */ }
+  if (!row) return htmlPage('YouTube sign-in', 'This sign-in link has expired. Open Riddim and tap Connect YouTube account again.', '');
+  let origin = '';
+  try { origin = new URL(row.redirect_uri).host; } catch { /* ignore */ }
+  const now = Math.floor(Date.now() / 1000);
+  const fail = async (message) => {
+    await env.DB.prepare("UPDATE yt_web_pending SET status = 'error', error = ? WHERE state_hash = ?")
+      .bind(message, row.state_hash).run().catch(() => {});
+    return htmlPage('YouTube sign-in did not finish', message, origin);
+  };
+  if (denied) {
+    return fail(denied === 'access_denied' ? 'Sign-in was cancelled. Open Riddim and try again.' : 'Google could not finish the sign-in. Open Riddim and try again.');
+  }
+  if (!code) return fail('Google did not send a sign-in code. Open Riddim and try again.');
+  if (row.expires_at <= now || row.status !== 'pending') return fail('This sign-in link has expired. Open Riddim and tap Connect YouTube account again.');
+  const client = oauthClient(env);
+  if (!client) return fail('Sign-in is not set up on this server yet.');
+  const response = await fetchTimed(OAUTH_TOKEN_URL, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: client.id, client_secret: client.secret, code,
+      code_verifier: row.verifier, redirect_uri: row.redirect_uri, grant_type: 'authorization_code',
+    }).toString(),
+  }, 12000).catch(() => null);
+  const data = response ? await response.json().catch(() => ({})) : {};
+  if (!response || !response.ok || !data.access_token) {
+    const issue = String(data.error || '');
+    const message = issue === 'redirect_uri_mismatch'
+      ? 'Google refused the reply address. Add ' + row.redirect_uri + ' as an allowed reply address in the Google client.'
+      : issue === 'invalid_client' || issue === 'unauthorized_client'
+        ? 'Google refused the sign-in client. Check the client ID and secret on this server.'
+        : 'Google did not finish the sign-in. Open Riddim and try again.';
+    return fail(message);
+  }
+  const token = randomToken(24);
+  const profile = await youtubeProfile(String(data.access_token));
+  await env.DB.prepare(
+    `INSERT INTO yt_accounts (id, access_token, refresh_token, expires_at, name, picture, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    await sha256(token), String(data.access_token), String(data.refresh_token || ''),
+    now + (Number(data.expires_in) || 3500), profile.name || '', profile.picture || '', now, now,
+  ).run();
+  await env.DB.prepare('DELETE FROM yt_accounts WHERE updated_at < ?').bind(now - 180 * 24 * 60 * 60).run();
+  await env.DB.prepare("UPDATE yt_web_pending SET status = 'done', token = ?, name = ?, picture = ?, error = '' WHERE state_hash = ?")
+    .bind(token, profile.name || '', profile.picture || '', row.state_hash).run();
+  return htmlPage('Connected to YouTube', 'Riddim is connected to your YouTube account. Go back to Riddim to continue.', origin);
+}
+
+async function ytAuthWebPoll(url, env) {
+  const handoff = String(url.searchParams.get('handoff') || '').trim();
+  if (!/^[a-f0-9]{32,96}$/.test(handoff)) return reply({ status: 'error', error: 'Could not finish YouTube sign-in.' }, 400);
+  await ensureSchema(env);
+  const key = await sha256(handoff);
+  const row = await env.DB.prepare('SELECT status, error, token, name, picture, expires_at FROM yt_web_pending WHERE handoff_hash = ? ORDER BY created_at DESC LIMIT 1').bind(key).first();
+  if (!row) return reply({ status: 'expired' });
+  const now = Math.floor(Date.now() / 1000);
+  if (row.status === 'done' && row.token) {
+    await env.DB.prepare('DELETE FROM yt_web_pending WHERE handoff_hash = ?').bind(key).run();
+    return reply({ status: 'done', token: row.token, account: { name: row.name || '', picture: row.picture || '' } });
+  }
+  if (row.status === 'error') {
+    await env.DB.prepare('DELETE FROM yt_web_pending WHERE handoff_hash = ?').bind(key).run();
+    return reply({ status: 'error', error: row.error || 'Could not finish YouTube sign-in.' });
+  }
+  if (row.expires_at <= now) {
+    await env.DB.prepare('DELETE FROM yt_web_pending WHERE handoff_hash = ?').bind(key).run();
+    return reply({ status: 'expired' });
+  }
+  return reply({ status: 'pending' });
+}
+
+// --- SoundCloud songs kept in Riddim inside a YouTube playlist ---
+const SC_EXTRA_ID = /^[A-Za-z0-9_-]{1,64}$/;
+function cleanExtraTrack(body) {
+  const t = body && typeof body.track === 'object' && body.track ? body.track : (body || {});
+  const videoId = String(body.video_id || t.videoId || t.id || '').trim();
+  if (!SC_EXTRA_ID.test(videoId)) return null;
+  const urlOk = (value, max) => (/^https:\/\//.test(String(value || '')) ? String(value).slice(0, max) : '');
+  return {
+    id: videoId, videoId, type: 'song', source: 'soundcloud',
+    stream: ['full', 'preview', 'none'].includes(t.stream) ? t.stream : 'full',
+    title: cleanText(t.title).slice(0, 200) || 'Unknown title',
+    artist: cleanText(t.artist).slice(0, 120),
+    duration: Math.max(0, Math.round(Number(t.duration) || 0)),
+    thumbnail: urlOk(t.thumbnail || t.art, 500),
+    permalink: urlOk(t.permalink, 300),
+    riddimOnly: true,
+  };
+}
+
+async function playlistExtras(env, accountId, playlistId) {
+  const result = await env.DB.prepare(
+    'SELECT track FROM yt_playlist_extras WHERE account_id = ? AND playlist_id = ? ORDER BY position ASC, created_at ASC',
+  ).bind(accountId, playlistId).all();
+  const out = [];
+  for (const row of (result && result.results) || []) {
+    try { const track = JSON.parse(row.track); if (track && track.videoId) out.push({ ...track, riddimOnly: true, source: 'soundcloud' }); } catch { /* skip bad row */ }
+  }
+  return out;
+}
+
+async function extraPositions(env, accountId, playlistId) {
+  const result = await env.DB.prepare(
+    'SELECT video_id, position FROM yt_playlist_extras WHERE account_id = ? AND playlist_id = ? ORDER BY position ASC, created_at ASC',
+  ).bind(accountId, playlistId).all();
+  return ((result && result.results) || []).map((row) => row.video_id);
 }
 
 async function accountRow(request, env) {
@@ -1255,6 +1454,16 @@ async function ytmLibraryPlaylists(env, row) {
       });
     });
   }
+  try {
+    const counts = await env.DB.prepare(
+      'SELECT playlist_id, COUNT(*) AS n FROM yt_playlist_extras WHERE account_id = ? GROUP BY playlist_id',
+    ).bind(row.id).all();
+    const extraCount = new Map(((counts && counts.results) || []).map((item) => [item.playlist_id, Number(item.n) || 0]));
+    for (const item of out) {
+      const extra = extraCount.get(item.id) || 0;
+      if (extra) item.count = (Number(item.count) || 0) + extra;
+    }
+  } catch { /* counts are optional */ }
   return out;
 }
 
@@ -1287,9 +1496,13 @@ async function ytmPlaylistDetail(env, row, rawId) {
       tracks.push(track);
     });
   }
+  const extras = await playlistExtras(env, row.id, id).catch(() => []);
+  const known = new Set(tracks.map((track) => track.videoId));
+  const all = tracks.slice(0, 500);
+  for (const extra of extras) if (!known.has(extra.videoId)) all.push(extra);
   return {
     id, title: title || (id === 'LM' ? 'Liked Music' : 'Playlist'),
-    tracks: tracks.slice(0, 500), owned: editable && id !== 'LM',
+    tracks: all, owned: editable && id !== 'LM',
   };
 }
 
@@ -1347,6 +1560,17 @@ async function accountMembershipRoute(request, env, url) {
   const { row, error } = await accountOrReply(request, env);
   if (error) return error;
   const videoId = String(url.searchParams.get('video_id') || '').trim();
+  if (url.searchParams.get('source') === 'soundcloud') {
+    if (!SC_EXTRA_ID.test(videoId)) return reply({ error: 'Invalid track id' }, 400);
+    try {
+      const result = await env.DB.prepare(
+        'SELECT playlist_id FROM yt_playlist_extras WHERE account_id = ? AND video_id = ?',
+      ).bind(row.id, videoId).all();
+      const membership = {};
+      for (const item of (result && result.results) || []) membership[item.playlist_id] = true;
+      return reply({ membership });
+    } catch (exc) { return accountErrorReply(exc); }
+  }
   if (!YT_VIDEO_ID.test(videoId)) return reply({ error: 'Invalid video id' }, 400);
   const cacheKey = row.id + '|' + videoId;
   const cached = ytmMembershipCache.get(cacheKey);
@@ -1388,7 +1612,48 @@ async function accountPlaylistActionRoute(request, env, url) {
     }
     const playlistId = cleanPlaylistId(body.playlist_id);
     const videoId = String(body.video_id || '').trim();
+    const source = String(body.source || (body.track && body.track.source) || 'youtube').toLowerCase();
     if (!playlistId) return reply({ error: 'Invalid playlist id' }, 400);
+    if (source === 'soundcloud') {
+      // These songs stay in Riddim. They are never sent to YouTube.
+      if (playlistId === 'LM') return reply({ error: 'SoundCloud songs cannot go in Liked Music.' }, 400);
+      const now = Math.floor(Date.now() / 1000);
+      if (url.pathname === '/api/playlist/add-track') {
+        const track = cleanExtraTrack(body);
+        if (!track) return reply({ error: 'Invalid track' }, 400);
+        const exists = await env.DB.prepare(
+          'SELECT 1 AS one FROM yt_playlist_extras WHERE account_id = ? AND playlist_id = ? AND video_id = ?',
+        ).bind(row.id, playlistId, track.videoId).first();
+        if (exists) return reply({ error: 'That song is already in this playlist', duplicate: true }, 409);
+        const order = await extraPositions(env, row.id, playlistId);
+        await env.DB.prepare(
+          'INSERT INTO yt_playlist_extras (account_id, playlist_id, video_id, track, position, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        ).bind(row.id, playlistId, track.videoId, JSON.stringify(track), order.length, now).run();
+        return reply({ ok: true, riddimOnly: true });
+      }
+      if (url.pathname === '/api/playlist/remove-track') {
+        await env.DB.prepare(
+          'DELETE FROM yt_playlist_extras WHERE account_id = ? AND playlist_id = ? AND video_id = ?',
+        ).bind(row.id, playlistId, videoId).run();
+        return reply({ ok: true, riddimOnly: true });
+      }
+      if (url.pathname === '/api/playlist/move-track') {
+        if (!SC_EXTRA_ID.test(videoId)) return reply({ error: 'Invalid track id' }, 400);
+        const order = await extraPositions(env, row.id, playlistId);
+        if (!order.includes(videoId)) return reply({ error: 'Track not found in playlist' }, 404);
+        const next = order.filter((id) => id !== videoId);
+        const beforeId = String(body.before_video_id || '').trim();
+        const at = beforeId && next.includes(beforeId) ? next.indexOf(beforeId) : next.length;
+        next.splice(at, 0, videoId);
+        for (let index = 0; index < next.length; index += 1) {
+          await env.DB.prepare(
+            'UPDATE yt_playlist_extras SET position = ? WHERE account_id = ? AND playlist_id = ? AND video_id = ?',
+          ).bind(index, row.id, playlistId, next[index]).run();
+        }
+        return reply({ ok: true, riddimOnly: true });
+      }
+      return reply({ error: 'Not found' }, 404);
+    }
     if (url.pathname === '/api/playlist/add-track') {
       if (!YT_VIDEO_ID.test(videoId)) return reply({ error: 'Invalid video id' }, 400);
       const data = await ytmAccountPost(env, row, 'browse/edit_playlist', {
@@ -2170,6 +2435,9 @@ export default {
       }
       if (url.pathname === '/api/yt/auth/start') return await ytAuthStart(request, env);
       if (url.pathname === '/api/yt/auth/poll') return await ytAuthPoll(url, env);
+      if (url.pathname === '/api/yt/auth/web' && request.method === 'POST') return await ytAuthWebStart(request, env);
+      if (url.pathname === '/api/yt/auth/callback' && request.method === 'GET') return await ytAuthCallback(request, env, url);
+      if (url.pathname === '/api/yt/auth/web/poll' && request.method === 'GET') return await ytAuthWebPoll(url, env);
       if (url.pathname === '/api/yt/auth/me') return await ytAuthMe(request, env);
       if (url.pathname === '/api/yt/auth/logout') return await ytAuthLogout(request, env);
       if (request.method === 'GET' && url.pathname === '/api/home/feed') return await homeFeedRoute(request, url, env);
