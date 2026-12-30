@@ -428,6 +428,180 @@ function collectMusicSongs(node, songs, seen, limit) {
   }
 }
 
+// --- search ranking ---------------------------------------------------------------
+// Same rules as backend/search_rank.py: the exact song and artist come first,
+// then official/album results; covers, live clips, remixes, sped-up versions,
+// karaoke, instrumentals, mashups, compilations, reactions, shorts and long
+// mixes are pushed down.
+const RANK_DESCRIPTOR_RE = /\([^()]*\)|\[[^\]]*\]|\{[^{}]*\}/g;
+const RANK_FEAT_RE = /\s*(?:[-\u2013\u2014]\s*)?\b(?:feat\.?|ft\.?|featuring)\b.*$/i;
+const RANK_UPLOAD_WORDS_RE = /\b(?:official|music|video|videos|audio|visualizer|visualiser|lyrics?|lyric|m\/v|mv|hd|hq|4k|explicit|clean|remastered|remaster|version|full|live|cover|remix|sped[\s-]*up|slowed|nightcore|karaoke|instrumental|mashup|compilation|mix|extended|radio[\s-]*edit)\b/gi;
+const RANK_NOISE = [
+  ['cover', -55, /\b(?:cover|covered|remake)\b/],
+  ['live', -45, /\b(?:live|concert|tour|unplugged|session)\b/],
+  ['remix', -45, /\b(?:remix|remixed|rmx|bootleg|flip)\b/],
+  ['speed', -45, /\b(?:sped[\s-]*up|speed[\s-]*up|slowed|nightcore|reverb|bass[\s-]*boosted|8d|pitched)\b/],
+  ['karaoke', -55, /\b(?:karaoke|backing[\s-]*track|minus[\s-]*one|sing[\s-]*along|no[\s-]*vocals|instrumental)\b/],
+  ['mix', -45, /\b(?:mashup|mega[\s-]*mix|megamix|medley|compilation|mix)\b/],
+  ['reaction', -65, /\b(?:reaction|reacts?|review|breakdown|tutorial|lesson|type[\s-]*beat|how[\s-]*to)\b/],
+  ['short', -40, /\b(?:shorts?|clip|snippet|teaser|preview)\b/],
+  ['loop', -60, /\b(?:loop|1[\s-]*hour|[0-9]+[\s-]*hours?|extended)\b/],
+  ['acoustic', -15, /\b(?:acoustic|piano|guitar|violin|lofi|lo[\s-]*fi)\b/],
+  ['lyrics', -10, /\b(?:lyrics?|lyric[\s-]*video)\b/],
+];
+const RANK_ASKED_WORDS = new Set(['cover', 'live', 'remix', 'remixed', 'sped', 'slowed', 'nightcore',
+  'karaoke', 'instrumental', 'mashup', 'compilation', 'mix', 'reaction', 'shorts', 'short', 'loop',
+  'acoustic', 'piano', 'lyrics', 'lyric', '8d']);
+
+function rankPlain(value) {
+  return String(value || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/&/g, ' and ').replace(/\u2019/g, "'");
+}
+
+function normalizeSearchText(value) {
+  return rankPlain(value).replace(/[^a-z0-9']+/g, ' ').trim().split(/\s+/).filter(Boolean).join(' ');
+}
+
+function baseTitle(value) {
+  const text = rankPlain(value).replace(RANK_DESCRIPTOR_RE, ' ').replace(RANK_FEAT_RE, ' ')
+    .replace(RANK_UPLOAD_WORDS_RE, ' ');
+  return text.replace(/[^a-z0-9']+/g, ' ').trim();
+}
+
+function baseArtist(value) {
+  const text = rankPlain(value).replace(/\s*-\s*topic\b/g, ' ').replace(/\s*vevo\s*$/g, ' ')
+    .replace(/\s*\bofficial\b\s*$/g, ' ');
+  return text.replace(/[^a-z0-9'&]+/g, ' ').trim();
+}
+
+function primaryArtist(value) {
+  return baseArtist(value).split(/\s*(?:,|&|\band\b|\bfeat\b|\bft\b|\bx\b|\bwith\b)\s*/)[0].trim();
+}
+
+function rankTokens(value) {
+  return String(value || '').split(' ').filter(Boolean);
+}
+
+function matchRatio(wanted, available) {
+  if (!wanted.length) return 0;
+  let hits = 0;
+  for (const token of wanted) if (available.has(token)) hits += 1;
+  return hits / wanted.length;
+}
+
+function searchDurationSeconds(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value > 100000 ? Math.round(value / 1000) : Math.round(value);
+  }
+  const text = String(value || '').trim();
+  if (!text) return 0;
+  if (/^\d+$/.test(text)) return Number(text);
+  const parts = text.split(':').map(Number);
+  if (parts.some((part) => !Number.isFinite(part))) return 0;
+  return parts.reduce((total, part) => total * 60 + part, 0);
+}
+
+function songNoisePenalty(titleNorm, artistNorm, queryNorm, wanted) {
+  const text = `${titleNorm} ${artistNorm}`;
+  let penalty = 0;
+  for (const [name, cost, pattern] of RANK_NOISE) {
+    if (!pattern.test(text)) continue;
+    if (pattern.test(queryNorm)) continue;
+    let asked = false;
+    for (const token of wanted) if (RANK_ASKED_WORDS.has(token)) { asked = true; break; }
+    if (asked) continue;
+    penalty += cost;
+  }
+  return Math.max(-90, penalty);
+}
+
+function askedVersionBonus(text, queryNorm) {
+  let bonus = 0;
+  for (const [, , pattern] of RANK_NOISE) {
+    if (pattern.test(queryNorm) && pattern.test(text)) bonus += 100;
+  }
+  return bonus;
+}
+
+function songRankScore(query, item, bonus = 0) {
+  const queryNorm = normalizeSearchText(query);
+  const titleNorm = normalizeSearchText(item && item.title);
+  const rawArtist = String((item && item.artist) || '');
+  const artistNorm = normalizeSearchText(rawArtist.replace(/\s*-\s*topic\s*$/i, '').replace(/\s*vevo\s*$/i, ''));
+  const titleBase = baseTitle(item && item.title);
+  const artistBase = baseArtist(rawArtist);
+  const titleTokens = rankTokens(titleBase || titleNorm);
+  const artistTokens = rankTokens(artistBase || artistNorm);
+  const queryTokens = rankTokens(queryNorm);
+  const wanted = new Set(queryTokens);
+  const available = new Set([...titleTokens, ...artistTokens]);
+  const titleSet = new Set(titleTokens);
+  const artistSet = new Set(artistTokens);
+  const containsAll = (wantedSet, set) => wantedSet.size > 0 && [...wantedSet].every((token) => set.has(token));
+  let score = 0;
+
+  if (titleNorm && queryNorm === titleNorm) score += 120;
+  if (titleBase && queryNorm === titleBase) score += 20;
+  const joined = new Set([`${titleBase} ${artistBase}`.trim(), `${artistBase} ${titleBase}`.trim()]);
+  if (joined.has(queryNorm)) score += 110;
+  if (titleBase && titleBase.length >= 2 && (titleNorm.includes(queryNorm) || queryNorm.includes(titleBase))) score += 55;
+  if (containsAll(wanted, available)) score += 35;
+  if (containsAll(wanted, titleSet)) score += 30;
+  if (containsAll(wanted, artistSet)) score += 25;
+  score += matchRatio(queryTokens, available) * 25;
+  score += matchRatio(queryTokens, titleSet) * 15;
+
+  if (artistBase && queryNorm === artistBase) score += 40;
+  if (artistBase && artistBase.length >= 3 && queryNorm.includes(artistBase)) score += 30;
+  if (artistTokens.length && wanted.size) score += matchRatio(artistTokens, wanted) * 25;
+  if (artistTokens.length && wanted.size && artistTokens.every((token) => wanted.has(token))) score += 20;
+  const anyArtistHit = artistTokens.some((token) => wanted.has(token));
+  if (wanted.size && artistTokens.length && !anyArtistHit && queryNorm !== titleBase) score -= 18;
+
+  const rawTitle = String((item && item.title) || '').toLowerCase();
+  const lowerArtist = rawArtist.toLowerCase();
+  if (lowerArtist.includes('topic') || lowerArtist.includes('vevo') || rawTitle.includes('official') || lowerArtist.includes('official')) score += 5;
+
+  score += songNoisePenalty(titleNorm, artistNorm, queryNorm, wanted);
+  score += askedVersionBonus(`${titleNorm} ${artistNorm}`, queryNorm);
+
+  const seconds = searchDurationSeconds(item && item.duration);
+  if (seconds) {
+    const requestedLong = ['mix', 'compilation', 'album', 'live', 'set', 'concert', 'podcast'].some((word) => wanted.has(word));
+    if (seconds < 25) score -= 25;
+    else if (seconds > 20 * 60 && !requestedLong) score -= 55;
+    else if (seconds > 10 * 60 && !requestedLong) score -= 35;
+  }
+  return score + bonus;
+}
+
+function rankSongs(query, songs, limit = null, bonus = null) {
+  const scored = [];
+  (songs || []).forEach((item, index) => {
+    if (!item || typeof item !== 'object') return;
+    let extra = 0;
+    if (bonus) { try { extra = Number(bonus(item)) || 0; } catch { extra = 0; } }
+    scored.push([songRankScore(query, item, extra), index, item]);
+  });
+  scored.sort((a, b) => (b[0] - a[0]) || (a[1] - b[1]));
+  const ranked = [];
+  const seenIds = new Set();
+  const seenKeys = new Set();
+  for (const [, , item] of scored) {
+    const id = String(item.videoId || item.id || '');
+    const titleKey = baseTitle(item.title) || normalizeSearchText(item.title);
+    const artistKey = primaryArtist(item.artist) || normalizeSearchText(item.artist);
+    const key = titleKey ? `${titleKey}\n${artistKey}` : '';
+    if (id && seenIds.has(id)) continue;
+    if (key && seenKeys.has(key)) continue;
+    if (id) seenIds.add(id);
+    if (key) seenKeys.add(key);
+    ranked.push(item);
+    if (limit !== null && ranked.length >= limit) break;
+  }
+  return ranked;
+}
+
 async function youtubeMusicSearch(query, limit) {
   const version = ytMusicClientVersion();
   const visitor = await youtubeVisitor().catch(() => '');
@@ -497,22 +671,24 @@ async function youtubeMusicSearchPage(query, limit) {
 async function youtubeSearch(query, limit) {
   const seen = new Set();
   const songs = [];
+  // Gather extra results, then rank them before cutting to the requested limit.
+  const gatherLimit = Math.max(limit * 2, 30);
   let error = null;
   const add = (list) => {
     for (const song of list || []) {
       if (song && song.videoId && !seen.has(song.videoId)) { seen.add(song.videoId); songs.push(song); }
-      if (songs.length >= limit) break;
+      if (songs.length >= gatherLimit) break;
     }
   };
   try {
-    add(await youtubeMusicSearch(query, limit));
+    add(await youtubeMusicSearch(query, gatherLimit));
   } catch (exc) { error = exc; }
   if (!songs.length) {
     try {
-      add(await youtubeMusicSearchPage(query, limit));
+      add(await youtubeMusicSearchPage(query, gatherLimit));
     } catch (exc) { error = error || exc; }
   }
-  if (songs.length) return songs.slice(0, limit);
+  if (songs.length) return rankSongs(query, songs, limit);
   try {
     const response = await fetchTimed(`https://www.youtube.com/youtubei/v1/search?key=${YT_KEY}&prettyPrint=false`, {
       method: 'POST',
@@ -530,7 +706,7 @@ async function youtubeSearch(query, limit) {
       }),
     }, 12000);
     if (!response.ok) throw new Error(`YouTube answered ${response.status}`);
-    collectYtSongs(await response.json(), songs, seen, limit);
+    collectYtSongs(await response.json(), songs, seen, gatherLimit);
   } catch (exc) {
     error = exc;
   }
@@ -542,13 +718,13 @@ async function youtubeSearch(query, limit) {
       }, 12000);
       if (!response.ok) throw new Error(`YouTube answered ${response.status}`);
       const data = ytInitialData(await response.text());
-      if (data) collectYtSongs(data, songs, seen, limit);
+      if (data) collectYtSongs(data, songs, seen, gatherLimit);
     } catch (exc) {
       if (!songs.length) error = error || exc;
     }
   }
   if (error && !songs.length) throw error;
-  return songs;
+  return rankSongs(query, songs, limit);
 }
 
 function findScClientId(text) {
@@ -628,7 +804,8 @@ async function soundcloudSearch(query, limit) {
     const clientId = await soundcloudClientId(attempt > 0);
     if (!clientId) break;
     try {
-      const url = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=${limit}&client_id=${encodeURIComponent(clientId)}`;
+      const apiLimit = Math.min(Math.max(limit * 2, 30), 60);
+      const url = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=${apiLimit}&client_id=${encodeURIComponent(clientId)}`;
       const response = await fetchTimed(url, {
         headers: { 'user-agent': ytUA, accept: 'application/json', 'accept-language': 'en-GB,en;q=0.9' },
       }, 12000);
@@ -639,8 +816,8 @@ async function soundcloudSearch(query, limit) {
       }
       if (!response.ok) throw new Error(`SoundCloud answered ${response.status}`);
       const data = await response.json();
-      const songs = ((data && data.collection) || []).map(scSongFromRaw).filter(Boolean).slice(0, limit);
-      return songs;
+      const songs = ((data && data.collection) || []).map(scSongFromRaw).filter(Boolean);
+      return rankSongs(query, songs, limit);
     } catch (exc) {
       lastError = exc;
       break;
